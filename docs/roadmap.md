@@ -21,13 +21,37 @@ the candidate-bound staging handoff. [Release policy](../RELEASING.md)
 
 **1.5 is the one that matters most** — one chronic issue from the memory, remediated, with the effect visible on the dashboard. That's the lighthouse-user story. The first loop (2026-11-17) bounded a volume that was nine days from exhaustion and measured the before/after, but it was found by review: the engine has no capacity rule and the digest does not report growth trends. Closing the detection half is what turns this into the story.
 
-### Governed-authority window (in progress)
+### Governed-authority window (closed)
 
 Authority is deliberately re-earned after a restart, so the only durable record
-of an activation or a withdrawal is the governance trail. A window is now open
+of an activation or a withdrawal is the governance trail. A window was opened
 against a pinned image digest with the capture tooling and invalidation rules
-defined in [governance evidence](governance-evidence.md). The trail is the
-artifact a claim about earned or withdrawn authority should quote.
+defined in [governance evidence](governance-evidence.md), but it is **closed**
+(19.0 h, `window_open: false`) and no new window is open; see the
+[evidence register](evidence-register.md). The trail is the artifact a claim
+about earned or withdrawn authority should quote — no such claim is supported
+right now. The ledger's write path was dead from 2026-11-20T21:32:52Z
+(`cascade-aap`; `cascade-k8s` last wrote at 21:31:50Z) to 2026-11-23T20:48:11Z and is
+repaired; the backlog drained, but a drain is not a recovery measurement.
+
+All four instances now write to the chain (`f4d4fe6`, installed engine digest `4eb0b7fc…`),
+including `cascade-memory` and `cascade-knowledge`, which were unattested until
+2026-11-23T22:06Z. Two engine defects closed on the way: an aggregator that drained only
+at start-up, and a flush timer for instances whose flush paths never run. What that pass
+also produced was the next piece of work rather than a claim; one of those items is now closed:
+
+- **`/ready` collision: closed in two commits and rolled (2026-11-24).** `9e109ff` makes the probe
+  a read — it asks the admission gate, takes no lifecycle lock, never drains or sheds, and arms the
+  drain clock `process()` already uses — and makes `/health.ready` equal `admission["open"]`, so the
+  two routes cannot disagree. That exposed a second defect: the drain verdict was bound to the exact
+  id set it was computed over, so every new completion made readiness report a refusal `process()`
+  does not make (355 of 361 samples on `cascade-aap`, which the kubelet de-routed for 3 min 20 s).
+  `ab4977a` binds the verdict to the commit destination with a 30 s age bound; rolled, it measured
+  `200` on 321 of 321 and 274 of 274 samples with no `Unhealthy` events. The fleet runs `9e109ff` on
+  the two idle instances and `ab4977a` on the two ingest instances; each restart's classifier loss is
+  booked from `classifier_restart_terminal_receipts_evicted`.
+- **The ledger's read path is still broken.** Paginated reads return 500 at the 10 s
+  ceiling over 37.4 M rows; the count needs to be estimated, cached, or keyset-paginated.
 
 ---
 

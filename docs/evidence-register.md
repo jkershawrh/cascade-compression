@@ -93,11 +93,138 @@ zero compression along with 13 other reverted files. The three instances were
 rebuilt in-cluster from `https://github.com/jkershawrh/cascade-compression.git`
 at commit `b097f7e` (BuildConfig `cascade-oss-b097f7e`, digest
 `sha256:036319a6…`) and all 119 installed engine files hash-verify to that
-commit (`89e81173…`). The attribution is therefore to a **commit**, not to a
-release: nothing signs this digest, and the package version string still reads
-`0.2.1rc2` although the commit is 29 commits past the tagged `f8bba91`.
-`cascade-knowledge` remains on `85704c97…` and is outside the current window,
-which is `20261120T212740Z`.
+commit. The digest method is sha256 over the concatenated bytes of the sorted
+`cascade_compression/**/*.py` files (`__pycache__` excluded), computed the same
+way for the installed package inside the pod and for
+`git archive <commit> cascade_compression`; under it `b097f7e` → `c9f3ea1e…`,
+`f8bba91` → `71d44a7a…`, `2439184` → `cf7b5901…` and `f4d4fe6` → `4eb0b7fc…`. An earlier `89e81173…`
+figure used a serialization that was not written down, so it is not
+reproducible and is replaced by these. The attribution is therefore to a
+**commit**, not to a release: nothing signs this digest, and the package
+version string still reads `0.2.1rc2` although the commit is 29 commits past
+the tagged `f8bba91`.
+`cascade-knowledge` remained on `85704c97…` at that point and was outside that window.
+
+### Status (2026-11-23): window closed and the fleet drained
+
+That window closed at **19.0 h** of capture coverage (2026-11-20T21:27:41Z →
+2026-11-21T16:30:01Z) with `window_open: false`, not at the planned 24 h: the cluster credential
+expired and thirteen consecutive capture slots failed auth. `cascade-k8s` contributed only 7.5 h
+(→ 2026-11-21T05:01:02Z), because its Bridge process was replaced at 05:02:08Z and refused every
+signal afterwards.
+
+The three instances then moved once more, to commit `2439184` (digest `sha256:a63ff8ed…`, installed
+engine digest `cf7b5901…`, pods 2026-11-23T17:38Z, 0 restarts), which carries the admission
+repairs made after this incident. The ledger's write path accepted nothing from 2026-11-20T21:32:52Z
+(`cascade-aap`; `cascade-k8s` last wrote at 21:31:50Z) until 2026-11-23T20:48:11Z, so `cascade-k8s`
+and `cascade-aap` were de-routed from 17:38Z while `/health` reported `ok`. The write path was then
+fixed on the ledger side — its database `statement_timeout` set to the engine's own 10 s, which ended
+a self-renewing convoy of uncancelled `COUNT(*)` backends — and both spools drained inside two
+minutes: `cascade-k8s` 98,000 of 100,000 rows in ~82 s, `cascade-aap` its full 150,000. Both answer
+`/ready` 200 and admit again; 29,288 entries landed in the chain between 20:48Z and 20:55Z.
+
+### Status (2026-11-23, later): all four instances are in the chain, and one loss is booked
+
+The fleet then moved once more, to commit `f4d4fe6` (image `sha256:37612282…`, installed engine
+digest `4eb0b7fc…`, verified identical inside the running `cascade-memory` and `cascade-k8s`
+containers): `cascade-memory` at 22:06:07Z, `cascade-knowledge` at 22:09:04Z, `cascade-k8s` and
+`cascade-aap` at 22:21:29Z. **All four now carry `CASCADE_LEDGER_URL` and all four wrote attested
+`memory.batch` entries in this pass**, so the previous sentence — that memory and knowledge serve but
+are unattested — no longer holds. `cascade-memory` wrote at 22:06:32.062Z, 22:10:37–22:15:17Z and
+22:35:08Z; `cascade-knowledge` at 22:09:10.622Z; `cascade-k8s` (under `agent_id`
+`cascade-kubernetes`) to 22:37:01Z; `cascade-aap` to 22:37:37Z.
+
+Attaching an instance is not retroactive, and this is the part that has to be stated plainly rather
+than folded into a drain figure. Before `cascade-memory` had a destination it checkpointed nothing,
+because every checkpoint trigger was gated on a ledger handoff; it held 287 audit events, 144
+federated memories and 143 evictions in RAM only. It was attached on the explicit decision to book
+the loss rather than wait: the 144 captured memories were exported, re-imported and verified, 19,713
+other buffered events drained in 10 `memory.batch` entries, and **the 287 audit events were lost and
+are recorded as lost**. Nothing in the chain covers them, and no counter was restated to hide the
+gap.
+
+Two further defects were found and closed in the same pass, both recorded in detail in the incident
+note rather than here. An aggregator drained only at start-up, because `/memories/import` checkpointed
+without handing off; that is fixed in `f4d4fe6` and observed on live federation traffic at 22:15Z
+(`pending` stayed 0, batches 16 → 18, receipts 22:15:09.213Z and 22:15:17.202Z). And a 12-minute
+federation gap (22:00:33Z–22:12:33Z, feed suspended at an archive bound) was closed by an explicit
+wide-`since` export from each source rather than silently skipped.
+
+**The readiness flap is measured, fixed in two passes, and rolled; on the wiring that was in place
+until 22:45Z it was an outage, not a nuisance.** `process()` holds `_lifecycle_lock` across its
+state checkpoint and `/ready` takes that lock with `blocking=False`, so a probe landing during a
+checkpoint returns `503 lifecycle_busy` in ~1 ms. After the `f4d4fe6` roll, `cascade-aap` returned
+`503` for 91 % of 4 Hz samples and `cascade-k8s` for 44 %, tracking ingest volume. For roughly ten
+minutes `cascade-aap` had no endpoints and refused 31 of 40 Service calls with `ECONNREFUSED` before
+recovering on its own. With one replica there is no second endpoint to fail over to, so withdrawal
+turns a refusal the engine would have counted and shed into a connection error it never sees.
+
+Readiness was then moved, at 22:45:18Z (`cascade-k8s`) and 22:46:07Z (`cascade-aap`), by a rollout
+outside this pass: `/ready` became `/health` with the image and every environment entry unchanged.
+The lock collision is not fixed by that. Direct reads of `/ready` at 22:49:56Z still returned
+`503 lifecycle_busy` for 100 % of 36 samples on `cascade-aap` and 26 % of 43 on `cascade-k8s`, and
+`/health` answers `200` with `ready: true` while `admission.open` is `false`. So the endpoint is no
+longer withdrawn — a counted refusal is no longer converted into an uncounted connection error — but
+the readiness signal no longer reports the refusal either, and the two restarts did not get the
+disk-vs-live check that preceded the earlier roll.
+
+Both defects are now closed in code, and the fix was rolled and measured on 2026-11-24. `9e109ff`
+makes the probe a read: `/ready` asks the admission gate, takes no lifecycle lock, never drains or
+sheds, and arms the same 2 s drain clock `process()` uses; `/health.ready` becomes
+`admission["open"]`, so the two routes cannot disagree in principle. Measured on the pre-fix wiring,
+`/health` answered `ready: true` beside `admission.open: false` in 24 of 54 samples on `cascade-aap`
+(44.4 %) and 62 of 106 on `cascade-k8s` (58.5 %), both blocked by
+`classification_completion_pending`; that contradiction is what the `/ready`→`/health` redirection
+was hiding.
+
+The first fix exposed a second defect of the same class under load, and the second commit closes it.
+The drain verdict was bound to the exact set of completion ids it was computed over, so every new
+completion invalidated it; on a classifier that lands a result faster than the 2 s drain interval
+that is every arrival. `/ready` then reported the mirror of the original error — a refusal
+`process()` does not make, because `process()` drains inline and proceeds. On `9e109ff`, `/ready`
+answered `503` on 28 of 141 samples (20 %) on `cascade-k8s` and 355 of 361 (98.3 %) on `cascade-aap`
+while that instance was accepting ~150 signals/s; the kubelet withdrew the `cascade-aap` endpoint at
+16:46:48Z for 3 min 20 s (28 probe failures) and it self-recovered at 16:50:08Z. `ab4977a` binds the
+verdict to the destination: a failed attempt, no attempt at all, or a success older than 30 s reads
+closed, and a new arrival does not. Membership is still reported, as
+`classification_completion_gate_covered`, so a verdict that predates the current set remains visible
+without being enforced.
+
+Roll timestamps and what each measured: `9e109ff` at 16:16:17Z (`cascade-memory`), 16:19:03Z
+(`cascade-knowledge`), 16:40:33Z (`cascade-k8s`), 16:43:06Z (`cascade-aap`); `ab4977a` at 16:56:40Z
+(`cascade-aap`) and 16:59:53Z (`cascade-k8s`). On `ab4977a`, `/ready` answered `200` on 321 of 321
+samples (120 s at 4 Hz) on `cascade-aap` and 274 of 274 on `cascade-k8s`, with 0 probe/gate
+disagreements, 0 `/health.ready` contradictions and no `Unhealthy` event, while
+`classification_completion_pending` continued to alternate `0`/`1` — the workload is unchanged; the
+report is. The two idle instances, which have no classifier, answered `200` on 120 of 120 and 240 of
+240. Measured alone, `/ready` is p50 0.9–1.7 ms and p95 1.0–61 ms on both loaded instances against a
+3 s probe timeout. The fleet therefore runs two builds: `9e109ff` on `cascade-memory` and
+`cascade-knowledge`, `ab4977a` on `cascade-aap` and `cascade-k8s`.
+
+Every one of those rolls carries the disk-vs-live check the 22:45Z/22:46Z pair did not get: the state
+file and spools were read against live counters immediately before the patch and again after.
+`cascade-memory` and `cascade-knowledge` moved their archives 49,032 → 49,032 and 9,505 → 9,505 with
+`formed_total` and `evictions_total` unchanged. `cascade-aap` and `cascade-k8s` matched disk to live
+on `signals_processed` and on the completion journal, but neither could be drained first:
+`CASCADE_LLM_QUEUE_FILE` is unset, so `_restore_classifier_work` converts every outstanding id into
+a `restart_interrupted` terminal receipt instead of replaying it. That loss is booked from
+`classifier_restart_terminal_receipts_evicted`: `cascade-k8s` 306,406 → 328,749 (+22,343 against
+22,344 outstanding) and 328,749 → 332,285 (+3,536 against 3,543); `cascade-aap` 764,211 → 815,321
+(+51,110 against 51,099) and 815,321 → 855,899 (+40,578 against 38,571, the excess being the ~26 s of
+admission between the snapshot and termination). A restart that converts a saturated queue into
+counted receipts is a booked loss, not a recovery, and it is recorded as one.
+
+The LLM lane is the remaining limit, and the rolls did not change it. Immediately before the first
+roll, `cascade-aap` sat at its 64 MiB byte cap (67,108,777 of 67,108,864 B, 87 B of headroom) with
+`llm_dropped_by_severity` `{info 13,057,927, low 505,994, medium 59,879, high 399, critical 17,928}`,
+an oldest queued item 2.4 h old, and 0.14–0.38 classified/s against continuous ingress. Clearing the
+queue did not change the rate that fills it.
+
+The ledger's read API is still broken: paginated reads return 500 at the 10 s ceiling rather than
+hanging, because an unbounded `COUNT(*)` cannot finish over 37.4 M rows. No window is open. Nothing
+in this register supports a claim about recovery, drain, or post-restart behaviour — a delivered
+backlog is not a recovery measurement — and the ratios recorded before this entry are frozen at their
+capture dates.
 
 ## What the historical evidence supports
 

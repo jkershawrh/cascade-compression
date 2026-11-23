@@ -107,7 +107,12 @@ code hash-verified). That artifact is attributed to a commit, not to a
 release: no tag, SBOM or CI attestation covers it. Historical proof results
 against earlier candidates still cannot automatically qualify this tag; the
 observation window and adjudication requirements for staging qualification
-are unchanged.
+are unchanged. **Later status (2026-11-23):** that deployment was itself
+superseded by commit `2439184` (`sha256:a63ff8ed…`), the window opened for it
+closed at 19.0 h with `window_open: false`, and no event produced in it reached
+the ledger; the fleet then moved to `f4d4fe6` (`sha256:37612282…`, installed
+engine digest `4eb0b7fc…`) on all four instances, which are now attested by
+`memory.batch` entries. See the [evidence register](evidence-register.md).
 
 ### Historical results
 
