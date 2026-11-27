@@ -307,11 +307,27 @@ def _consume_page(bridge, page, cursor, scope, db):
         raise Incomplete("window_changed")
     if offset is None:
         _checkpoint(bridge, None, high_ts, scope, seen)
+        _prune(db, bridge)
         return None
     continuation = dict(cursor, offset=offset, total=page["total_count"],
                         high_ts=high_ts)
     _checkpoint(bridge, continuation, cursor["from_ts"], scope, seen)
+    _prune(db, bridge)
     return continuation
+
+
+def _prune(db, bridge):
+    """Retire receipts behind the durable floor; never a reason to withhold."""
+    if db is None:
+        return
+    try:
+        removed = verdict_receipts.prune(db, bridge._verdict_watermark)
+    except Exception:
+        log.debug("Verdict receipt retention skipped", exc_info=True)
+        return
+    if removed:
+        log.debug("Pruned %d verdict receipt(s) behind watermark %s",
+                  removed, bridge._verdict_watermark)
 
 
 def poll(bridge):

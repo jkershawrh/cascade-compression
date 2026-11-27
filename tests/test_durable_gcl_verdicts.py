@@ -569,3 +569,36 @@ def test_one_effect_checkpoint_and_one_cursor_checkpoint_per_page(start, ledger,
     assert b._poll_gcl_verdicts()
     assert saves.call_count == 2
     assert all(b.get_verdict_receipt(str(i))["verdict"] == "FAILS" for i in range(5))
+
+
+def test_receipts_behind_the_durable_floor_retire_but_an_effect_is_never_reapplied(
+        start, ledger, monkeypatch):
+    monkeypatch.setenv("CASCADE_VERDICT_RECEIPT_MARGIN_MS", "60000")
+    b = start()
+    old, fresh = now_ms() - 3 * 3600 * 1000, now_ms() - 60000
+    ledger.rows = [verdict("old", old)]
+    assert b._poll_gcl_verdicts()
+    # The floor has not moved past the entry yet, so its receipt still guards it.
+    assert b.get_verdict_receipt("old")["verdict"] == "FAILS"
+    ledger.rows.append(verdict("fresh", fresh))
+    assert b._poll_gcl_verdicts() and b._fn_count == 2
+    # EOF advanced the floor past "old"; nothing can read it again.
+    assert b.get_verdict_receipt("old") is None
+    assert b.get_verdict_receipt("fresh")["verdict"] == "FAILS"
+    assert b._poll_gcl_verdicts()
+    assert b._fn_count == 2 and b.get_verdict_receipt("old") is None
+
+
+def test_a_pruned_receipt_cannot_resurrect_a_demotion_after_restart(start, ledger, monkeypatch):
+    monkeypatch.setenv("CASCADE_VERDICT_RECEIPT_MARGIN_MS", "60000")
+    b = start()
+    old, fresh = now_ms() - 3 * 3600 * 1000, now_ms() - 60000
+    ledger.rows = [verdict("old", old)]
+    assert b._poll_gcl_verdicts()
+    ledger.rows.append(verdict("fresh", fresh))
+    assert b._poll_gcl_verdicts() and b._fn_count == 2
+    b.close()
+    b = start()
+    assert b._poll_gcl_verdicts()
+    # The window starts at the durable floor, so the pruned entry is unreachable.
+    assert b._fn_count == 0 and b.get_verdict_receipt("old") is None
