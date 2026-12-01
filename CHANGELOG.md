@@ -28,6 +28,14 @@ Found by a 2026-11-17 review of the deployed instances. None of these are in
   only when authority lapses (activation TTL expiry, or restored evidence or
   configuration no longer valid), never after a false-negative withdrawal.
   A regression test pins that elapsed time alone never lifts a demotion.
+- Honour the tier-3 dominant-noise window. `DominantNoiseSuppressor` pruned
+  every seen entry at the default 300 s window, so a type earning the
+  3600 s tier was delivered again after 5 minutes instead of an hour.
+  Expiry now keeps entries for the longest window any type holds; each
+  lookup still uses that type's own window, so untiered types keep 300 s.
+  Behaviour change: tier-3 dominant-noise types are suppressed for the full
+  hour (about 12 times fewer deliveries than before). Suite: 1,626 passed /
+  7 skipped.
 
 ## 0.2.1rc1 - 2026-11-12
 
