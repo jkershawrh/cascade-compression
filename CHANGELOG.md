@@ -22,6 +22,12 @@ Found by a 2026-11-17 review of the deployed instances. None of these are in
   A binary build from a working tree holding them installed the previous
   wheel's code and metadata: the image reported `0.2.1rc1` while the tree was
   `0.2.1rc2`, and none of the source changes were present.
+- Correct the promotion engine's docstring, which promised "a cooling-off
+  period" after a false-negative demotion. There is none: a demoted agent
+  stays deactivated until `reactivate()` is called, and the bridge calls it
+  only when authority lapses (activation TTL expiry, or restored evidence or
+  configuration no longer valid), never after a false-negative withdrawal.
+  A regression test pins that elapsed time alone never lifts a demotion.
 
 ## 0.2.1rc1 - 2026-11-12
 

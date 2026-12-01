@@ -2,7 +2,8 @@
 
 Validates:
 - Zero FN invariant: nano+ agents with ANY false negative are instantly demoted
-- Instant demotion with cooling-off: demoted agents reset to draft, samples zeroed
+- Instant demotion: demoted agents reset to draft, deactivated, samples zeroed;
+  no time-based cooling-off, only an explicit reactivate() lets them climb again
 - Promotion provenance: every tier transition emits a PromotionEvent with full evidence
 - Human gate: pending_approval blocks activation until human_approved=True
 - Edge cases: 199 safe + 1 real incident, re-promotion after demotion
@@ -200,7 +201,7 @@ class TestInstantDemotion:
         agent = engine.check_promotion(agent)
         assert agent.tier == "candidate"
 
-    def test_cooling_off_requires_fresh_samples(self, engine, cpu_rule, baseline):
+    def test_reactivated_agent_requires_fresh_samples(self, engine, cpu_rule, baseline):
         """After demotion, samples_tested is 0 — agent must re-accumulate."""
         agent = promote_to_nano(engine, cpu_rule, baseline)
         engine.demote(agent, reason="test")
@@ -209,6 +210,16 @@ class TestInstantDemotion:
         agent = engine.validate(agent, cpu_rule, make_clean_signals(10, 10), baseline)
         agent = engine.check_promotion(agent)
         assert agent.tier == "draft"  # only 20 samples, need 50 for candidate
+
+    def test_no_time_based_cooling_off(self, engine, cpu_rule, baseline):
+        """Elapsed time alone never lifts a demotion; only reactivate() does."""
+        agent = promote_to_nano(engine, cpu_rule, baseline)
+        engine.demote(agent, reason="false negative")
+        agent.deactivated_at = datetime.now(timezone.utc) - timedelta(days=365)
+        agent = engine.validate(agent, cpu_rule, make_clean_signals(300, 300), baseline)
+        agent = engine.check_promotion(agent)
+        assert agent.tier == "draft"
+        assert agent.deactivated is True
 
     def test_demoted_agent_clears_human_approved(self, engine, cpu_rule, baseline):
         agent = promote_to_nano(engine, cpu_rule, baseline)

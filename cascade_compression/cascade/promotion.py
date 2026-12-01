@@ -11,7 +11,13 @@ Each promotion requires meeting empirical thresholds for accuracy,
 false positive rate, false negative rate, and sample count.
 
 Zero-FN invariant: activated agents (nano+) with ANY false negative
-are instantly demoted to draft with a cooling-off period.
+are instantly demoted to draft and deactivated, with every count zeroed.
+A deactivated agent cannot promote until reactivate() is called; there is
+no time-based cooling-off and the engine never reactivates on a timer.
+The bridge calls reactivate() only on authority-lapse paths (activation
+TTL expiry, or restored evidence or configuration no longer valid), never
+after a false-negative withdrawal. A reactivated agent re-earns every
+tier from zero samples.
 """
 
 from __future__ import annotations
