@@ -226,6 +226,80 @@ in this register supports a claim about recovery, drain, or post-restart behavio
 backlog is not a recovery measurement — and the ratios recorded before this entry are frozen at their
 capture dates.
 
+### Status (2026-12-08): the discard is throughput arithmetic, not a record-shape defect
+
+Both platform instances now run `0073fbb` (image `sha256:604628e1…`), verified in a probe pod started
+from that image reference at
+`/opt/app-root/lib64/python3.11/site-packages/cascade_compression/classification_completion.py`
+(`PER_MEMBER`, `QUAL_GUARD` both present). The change resolves a capacity-evicted completion member
+individually instead of discarding the whole record: a dead member is counted as dropped and never
+applied, survivors apply, and a record that applied nothing is not counted as a qualification
+observation.
+
+**The change is correct and, on `cascade-aap`, it cannot move the applied rate.** A record only has
+siblings when coalescing folds byte-identical deliveries, and the fold key excludes `signal_id` and
+`_memory_ids` while each member keeps its own target (an unbound signal's content hash is bound to
+its own `observation_id`). Reading the durable spools at 2026-12-08T17:11Z: `cascade-aap` held
+49,751 of 49,751 single-member entries with `llm_coalesced` at 0, and `cascade-k8s` held 1,798
+multi-member entries of 8,617 (525 at 2 members, 776 at 3, 269 at 4, and a tail to 43). So sibling
+destruction was real on `cascade-k8s` and absent on `cascade-aap`; the commit that introduced the
+change first described it as a 200-member batch destroying `cascade-aap`'s survivors, which is wrong
+for that instance, and the message was corrected before the artifact was built (same tree,
+`95c50edd…`).
+
+The measured binding constraint is inference throughput, not eviction semantics. Over 302 s
+(`cascade-k8s` 17:16:11.7Z→17:21:13.2Z, `cascade-aap` 17:16:18.8Z→17:21:21.1Z): `cascade-aap`
+enqueued 18,156, dispatched nothing (`process.dispatched` 400 → 400), counted 18,231 in `llm_dropped`
+(buffer byte-cap shedding), completed 25 inferences and **discarded 24 of them at application**
+(`llm_classified` 1 → 26, `llm_dropped_target_evicted` 1 → 25); `cascade-k8s` enqueued 1,105,
+dispatched nothing (3,061 → 3,061), completed 103 inferences, discarded 115 members and grew its
+spool by 574 entries. Both read `llm_inflight` 2 of `llm_max_inflight` 2 at each end of the window.
+That counter is not a batch count: `_classify_one_limited` increments it per individual
+classification behind a `BoundedSemaphore` sized by `CASCADE_LLM_MAX_INFLIGHT`, so the lane runs two
+classifications at a time. At 25 and 103 completions per 302 s across two slots, a completed
+classification costs about 24 s on `cascade-aap` and 6 s on `cascade-k8s`, against admission of about
+60/s and 3.7/s.
+
+The turnover measurement explains why those results land on dead targets. Between 17:21:38Z and
+17:23:08Z (90.3 s) `cascade-aap` formed 6,701 memories (74/s) into an archive holding 9,695–9,994 of
+its 10,000 bound, so a memory survives roughly 130 s; `cascade-k8s` formed 320 (3.5/s) into
+9,145–9,465, so it survives roughly 2,650 s. Queue residence at the same time was 934–973 s on
+`cascade-aap` and 3,681 s on `cascade-k8s` (`llm_oldest_queue_age_seconds`). A completion therefore
+arrives roughly 7 archive lifetimes late on `cascade-aap` and 1.4 lifetimes late on `cascade-k8s`.
+Holding a target that long would need about 72,000 resident memories on `cascade-aap` (74/s × 973 s)
+and 12,900 on `cascade-k8s` (3.5/s × 3,681 s) against the 10,000 bound. That is a capacity decision,
+not a repair: the lane completes ~0.08 inferences/s against ~60/s of admission, so a larger bound
+only lengthens the residence it must cover, and the backlog is not closed by sizing it.
+
+Both rolls booked zero because the durable spool carried the work, not because nothing was
+outstanding. `cascade-k8s` was replaced at 17:13:45Z and ready at 17:14:29Z, `cascade-aap` replaced at
+17:14:45Z and ready at 17:15:46Z; `classifier_restart_terminal_receipts_evicted` was 482,725 → 482,725
+and 1,163,087 → 1,163,087, with `llm_expired` 0 on both, `write_failures` 0,
+`uncommitted_changes` 0 and `adopted_from_unspooled_snapshot` false; the spools reopened holding
+9,471 and 49,522 entries. An earlier build of the same tree (`0af1c18`, digest `sha256:19c8c982…`)
+had been rolled at 17:04:45Z and 17:06:00Z on the same zero booking, and was replaced nine minutes
+later only to keep the deployed image's commit label pointing at a commit that exists; no measurement
+here is attributed to it beyond a 122 s sample (17:07:09Z→17:09:11Z) showing the same static
+dispatch.
+
+Three things are measured but not explained, and they are recorded as open rather than folded into
+the figures above. `process.classified` did not move on `cascade-aap` (+0) while `llm_classified`
+moved +25 — `llm_classified` counts an inference when its result is recorded, not when it is applied,
+so the per-process counter and the lifecycle counter measure different instants and diverge under
+near-total discard. `process.dispatched` did not move on either instance between the two snapshots
+despite completions returning, which the batch/replay accounting does not yet account for. And the
+inherited backlog is still unclosed: `in_flight` 362,895 with `unattributed` 362,303 on
+`cascade-aap`, and 1,932,496 with 1,929,445 on `cascade-k8s`, both `reconciled: false`, carried
+across restarts.
+
+No claim follows from this entry about an improved applied rate. On `cascade-aap` the discard ratio
+after the roll is unchanged, and the lane is limited by two concurrent classifications at 6–24 s
+each, which no completion-layer fix raises. What the entry establishes is narrower: the all-or-nothing
+discard destroyed siblings where multi-member records exist (`cascade-k8s`), it did not on
+`cascade-aap`, and the reason `cascade-aap` applies almost nothing is that its completions arrive
+about seven archive lifetimes after admission. No window is open; the ratios above are single
+302-second and 90-second samples at the timestamps given.
+
 ## What the historical evidence supports
 
 | Evidence | Bounded observation | Limit |
