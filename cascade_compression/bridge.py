@@ -593,6 +593,10 @@ class CascadeBridge(LifecycleControls):
         self._durable_recovered_ids: set = set()
         self._durable_recovered_accounted: set = set()
         self._accounting_restored_from_snapshot = False
+        # Set when a snapshot written without a work spool is adopted by a
+        # process that now has one; the retained completions resume from the
+        # snapshot rather than from spool rows.
+        self._spool_adopted_from_unspooled_snapshot = False
         self._durable_memory_checkpoint_healthy = True
         self._durable_memory_checkpoint_failures = 0
 
@@ -1340,6 +1344,13 @@ class CascadeBridge(LifecycleControls):
             return
         # Failure must stop dispatch; it must not silently fall back to RAM.
         expired = self._durable_queue.expire(protected=self._classifier_inflight)
+        if expired:
+            # Expiry is a real loss and used to happen silently. The spool's own
+            # ``expired`` counter is the durable record; this line is the audit
+            # trail that says when it moved.
+            log.warning(
+                "Dropped %d TTL-expired classification entries from the work "
+                "spool (ttl=%ss)", len(expired), self._durable_queue.ttl_seconds)
         self._durable_persisted_ids.difference_update(expired)
         self._durable_queue.healthy = True
         for name, byte_name in (("_llm_buffer", "_llm_buffer_bytes"),
@@ -3628,7 +3639,15 @@ class CascadeBridge(LifecycleControls):
                 self._durable_queue.stats() if self._durable_queue is not None
                 else {"enabled": False}
             )
+            # Expiry is measured only while a spool exists. Absent, not zero,
+            # when the spool is disabled: the counter would otherwise claim
+            # "nothing expired" for a channel that was never observed.
+            if stats["llm_durable_queue"].get("enabled"):
+                stats["llm_expired"] = int(
+                    stats["llm_durable_queue"].get("counters", {}).get("expired", 0))
             stats["llm_durable_queue"]["uncommitted_changes"] = len(self._durable_dirty)
+            stats["llm_durable_queue"]["adopted_from_unspooled_snapshot"] = bool(
+                self._spool_adopted_from_unspooled_snapshot)
             stats["llm_durable_queue"]["memory_checkpoint_healthy"] = (
                 self._durable_memory_checkpoint_healthy
             )

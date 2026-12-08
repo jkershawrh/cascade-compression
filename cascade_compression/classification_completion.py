@@ -100,6 +100,37 @@ def snapshot(bridge):
     return dict(journal, sha256=digest(journal))
 
 
+def _adopt_unspooled_journal(bridge, saved):
+    """Accept a snapshot written before the work spool existed.
+
+    A snapshot from a process with no spool records ``work_spool: None``. Its
+    retained completions carry their whole record -- frozen result, member
+    bindings, and the apply cursor -- so they resume from the snapshot itself,
+    and ``acknowledge`` is already a no-op for ids the spool never held
+    (``_mark_durable_locked`` ignores deletes for ids it did not persist).
+
+    Refusing here is what turned enabling the spool into a crash loop: any
+    instance holding a completion at the instant the spool is configured boots
+    to 503 forever, because the journal can never acquire a spool identity it
+    did not have when it was written.
+
+    The transition is admitted only when the spool holds none of the ids the
+    journal claims. Overlap is genuinely ambiguous -- the same work would be
+    both spooled and snapshot-retained -- and stays fatal, as does any case
+    where the snapshot names a different spool or the spool has been removed.
+    """
+    owned = set(saved["pending"]) | set(saved["acknowledge"])
+    spooled = {entry["_work_id"] for entry in bridge._durable_staged_entries}
+    if saved["work_spool"] is not None or spool_identity(bridge) is None or owned & spooled:
+        raise ValueError("classification completion requires its original work spool")
+    log.warning(
+        "Adopting an unspooled classification journal: %d pending and %d "
+        "acknowledged completion(s) resume from the snapshot; the work spool "
+        "holds none of their ids",
+        len(saved["pending"]), len(saved["acknowledge"]))
+    bridge._spool_adopted_from_unspooled_snapshot = True
+
+
 def restore(bridge, state):
     """Separate known completions from rc1's interrupted-work replay policy."""
     saved = state.get("classification_completion", {})
@@ -108,7 +139,7 @@ def restore(bridge, state):
         if digest(unsigned) != saved.get("sha256"):
             raise ValueError("corrupt classification completion journal")
         if (saved["pending"] or saved["acknowledge"]) and saved["work_spool"] != spool_identity(bridge):
-            raise ValueError("classification completion requires its original work spool")
+            _adopt_unspooled_journal(bridge, saved)
     pending = saved.get("pending", {})
     ack = set(saved.get("acknowledge", []))
     if pending.keys() & ack:
