@@ -313,29 +313,38 @@ def apply(bridge, work_id):
     value = record["result"]
     members = record["members"]
     start = cursor = record["next_member"]
-    # All-or-nothing destination check. A member whose linked memory was
-    # capacity-evicted can never apply, and nothing has been mutated in this
-    # pass. The record is resolved as dropped work — mirroring the
-    # restore-time discard — so admission is not blocked forever; it is never
-    # counted as success. Mid-flight eviction inside the application loop
-    # keeps the stricter deferral (the audit buffer may drain and resume).
+    # Per-member destination check. A member whose linked memory was
+    # capacity-evicted can never apply, but sibling members are independent
+    # observations and are not implicated in that loss.
+    #
+    # This used to discard the whole record. On 2026-12-08 that path consumed
+    # every completion cascade-aap produced: the archive turns over roughly
+    # every 248 s while a record waits tens of hours, so by the time a
+    # classification arrives its target is normally long gone, and one dead
+    # member destroyed the surviving members with it. The dead members are
+    # still resolved as dropped work -- counted, never applied, never
+    # reported as success -- and the survivors proceed to apply.
+    #
+    # Mid-flight eviction inside the application loop below keeps the
+    # stricter deferral (the audit buffer may drain and resume).
     if archive is not None:
-        for sid, target in members[cursor:]:
-            if target and archive.get(UUID(target)) is None:
-                unapplied = len(members) - cursor
-                log.warning(
-                    "Discarding classification %s: %d unapplied member "
-                    "target(s) evicted before application (capacity)",
-                    work_id, unapplied)
-                del bridge._completion_pending[work_id]
-                with bridge._llm_queue_lock:
-                    bridge._classifier_inflight.pop(work_id, None)
-                    bridge._llm_accounting_dropped += unapplied
-                    bridge._llm_dropped_target_evicted += unapplied
-                if bridge._durable_queue is not None:
-                    bridge._mark_durable_locked(
-                        {"_work_id": work_id}, delete=True)
-                return True
+        dead = [m for m in members[cursor:]
+                if m[1] and archive.get(UUID(m[1])) is None]
+        if dead:
+            log.warning(
+                "Discarding %d of %d unapplied classification member(s) from "
+                "%s: linked memory evicted before application (capacity)",
+                len(dead), len(members) - cursor, work_id)
+            dead_ids = {id(m) for m in dead}
+            members = [m for m in members if id(m) not in dead_ids]
+            record["members"] = members
+            with bridge._pending_memory_lock:
+                for sid, target in dead:
+                    if str(bridge._pending_memory_ids.get(sid)) == target:
+                        bridge._pending_memory_ids.pop(sid, None)
+            with bridge._llm_queue_lock:
+                bridge._llm_accounting_dropped += len(dead)
+                bridge._llm_dropped_target_evicted += len(dead)
     original = {}
     prior_fence = bridge._learning_fence_reason
     noise = value["label"] in SUPPRESSIVE_LABELS
@@ -374,7 +383,13 @@ def apply(bridge, work_id):
                 if bridge._durable_queue is not None:
                     bridge._completion_ack.add(work_id)
                 finished = True
-                if not (value["cache_hit"] and noise):
+                # `members` is the record's applied set at completion: the
+                # prefix applied by earlier passes plus this pass's survivors
+                # (dead members were pruned before the loop). An empty set
+                # means nothing was ever applied, and qualification counts
+                # must not be incremented for work that never landed -- that
+                # would confer authority on zero observations.
+                if members and not (value["cache_hit"] and noise):
                     # A negative qualification may checkpoint immediately. All
                     # memory, audit, and accounting fields are already staged.
                     if bridge._record_qualification(record["context"], noise) is False:

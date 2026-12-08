@@ -30,6 +30,20 @@ def admitted(bridge):
     return entry, dict(bridge._pending_memory_ids)
 
 
+def evict_one(bridge, links):
+    """Capacity-evict exactly one linked memory and return its signal id.
+
+    One dead destination is not evidence about its siblings: the other
+    linked memories stay live and must still apply.
+    """
+    bridge.memory_archive._max_capacity = 1
+    bridge.memory_archive.store(Signal(signal_type="pressure"))
+    for sid, mid in links.items():
+        if bridge.memory_archive.get(mid) is None:
+            return sid
+    raise AssertionError("no linked memory was evicted")
+
+
 def classify(bridge):
     bridge.classifier.classify = Mock(return_value=ClassificationResult(
         label="real_incident", backend="fixture", model_revision="r1"))
@@ -423,30 +437,37 @@ def test_shared_memory_identifies_the_final_event_and_does_not_gain_verification
 
 
 def test_missing_linked_memory_resolves_as_dropped_never_success(files):
-    """An evicted destination resolves the work as dropped, never success.
+    """An evicted destination resolves that member as dropped, never success.
 
     Production incident (2026-11-12, fifth phase): a retained record whose
     member target was capacity-evicted stayed pending forever, and the
     admission gate refused every new batch while pending work could not
     complete — the collectors retried HTTP 503 for 40+ minutes with the
-    instance otherwise healthy. Unapplicable work is now resolved as
-    dropped (mirroring the restore-time discard): no classification is
-    applied, no success is manufactured, and admission continues.
+    instance otherwise healthy. The unapplicable member is resolved as
+    dropped (mirroring the restore-time discard): it is never applied, never
+    manufactured as success, and admission continues.
+
+    The members that remain live are independent observations and are still
+    applied (amended 2026-12-08; see test_target_eviction_resolution). The
+    record is one batch, not one fate: discarding every member because one
+    destination died destroyed the survivors' classifications, which is what
+    made cascade-aap apply nothing at all.
     """
     b = CascadeBridge(llm_url="http://fixture.invalid")
     try:
         entry, links = admitted(b)
         # Simulate a capacity eviction after durable work admission.
-        b.memory_archive._max_capacity = 1
-        b.memory_archive.store(Signal(signal_type="pressure"))
+        victim = evict_one(b, links)
         b.classifier.classify = Mock(return_value=ClassificationResult(label="real_incident", backend="fixture"))
         b._dispatch_llm_batches()
-        # The work resolves (as dropped, never success): the cycle completes.
+        # The work resolves: the cycle completes without manufacturing a
+        # success for the unapplicable member.
         assert b.wait_for_llm(2)
         state = json.loads(files.read_text())
-        # Never manufactured as success; nothing was applied.
-        assert state["classifier_work"]["accounting"]["succeeded"] == 0
-        assert not updates(state)
+        assert state["classifier_work"]["accounting"]["dropped"] == 1
+        # The surviving members applied; the evicted one did not.
+        assert state["classifier_work"]["accounting"]["succeeded"] == 2
+        assert {e["details"]["signal_id"] for e in updates(state)} == set(links) - {victim}
         assert not b._classifier_terminal_receipts
         # The record is resolved, not stuck: nothing stays pending and the
         # bridge keeps admitting work.
@@ -536,22 +557,26 @@ def test_runtime_evicted_target_resolves_without_fencing(files):
     Production incident (2026-11-12): instances whose archives run at
     capacity fenced with "classification application uncertain" when a
     linked memory was evicted between retention and application, degrading
-    /health to 503 and crash-looping the instance. The work is resolved as
-    dropped (never a manufactured success) and the bridge keeps serving:
-    eviction is routine capacity behavior, not commit uncertainty.
+    /health to 503 and crash-looping the instance. The unapplicable member is
+    resolved as dropped (never a manufactured success) and the bridge keeps
+    serving: eviction is routine capacity behavior, not commit uncertainty.
+
+    Sibling members still apply (amended 2026-12-08). The fence must not
+    spread, and neither must the loss.
     """
     b = CascadeBridge(llm_url="http://fixture.invalid")
     try:
         entry, links = admitted(b)
         # Simulate a capacity eviction after durable work admission.
-        b.memory_archive._max_capacity = 1
-        b.memory_archive.store(Signal(signal_type="pressure"))
+        victim = evict_one(b, links)
         b.classifier.classify = Mock(return_value=ClassificationResult(label="real_incident", backend="fixture"))
         b._dispatch_llm_batches()
-        # The work resolves (as dropped, never success): the cycle completes.
+        # The work resolves: the live members apply and the loss is counted.
         assert b.wait_for_llm(2)
         state = json.loads(files.read_text())
-        assert state["classifier_work"]["accounting"]["succeeded"] == 0
+        assert state["classifier_work"]["accounting"]["succeeded"] == 2
+        assert state["classifier_work"]["accounting"]["dropped"] == 1
+        assert {e["details"]["signal_id"] for e in updates(state)} == set(links) - {victim}
         # No fence and no stuck pending record: the bridge keeps accepting
         # and classifying work.
         assert b._classifier_recovery_error == ""
@@ -571,21 +596,24 @@ def test_runtime_evicted_target_counts_the_loss_separately_from_buffer_drops(fil
     log distinguished "the inference lane never applies anything" from "the
     lane is idle", and llm_dropped counted byte-cap queue drops instead. The
     eviction discard is now counted on its own, per process.
+
+    Only the evicted member is a loss; the survivors still classify
+    (amended 2026-12-08). Counting the whole record as dropped would
+    over-state the loss and hide that the lane is applying work.
     """
     b = CascadeBridge(llm_url="http://fixture.invalid")
     try:
         entry, links = admitted(b)
-        b.memory_archive._max_capacity = 1
-        b.memory_archive.store(Signal(signal_type="pressure"))
+        evict_one(b, links)
         b.classifier.classify = Mock(return_value=ClassificationResult(
             label="real_incident", backend="fixture"))
         b._dispatch_llm_batches()
         assert b.wait_for_llm(2)
         stats = b.get_stats()
         members = len(entry.get("_signal_ids") or [entry["signal_id"]])
-        assert stats["llm_dropped_target_evicted"] == members
-        # Nothing was applied and nothing was manufactured as success.
-        assert stats["llm_signal_outcomes_since_start"]["classified"] == 0
+        # Exactly one destination died; the rest applied.
+        assert stats["llm_dropped_target_evicted"] == 1
+        assert stats["llm_signal_outcomes_since_start"]["classified"] == members - 1
         # This counter is per-process: it is not part of the restored ledger.
         state = json.loads(files.read_text())
         assert "llm_dropped_target_evicted" not in state["classifier_work"]["accounting"]
