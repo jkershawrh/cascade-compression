@@ -152,8 +152,11 @@ class DominantNoiseSuppressor:
             return []
 
         now = time.monotonic()
-        # Expire old entries
-        self._seen = {k: v for k, v in self._seen.items() if now - v < self._window}
+        # Expire entries older than the longest window any type holds. Pruning
+        # at the default window would cut a tiered type's longer window short;
+        # each lookup below still applies that type's own window.
+        horizon = max([self._window, *self._tiers.values()])
+        self._seen = {k: v for k, v in self._seen.items() if now - v < horizon}
 
         decisions = []
         for s in signals:

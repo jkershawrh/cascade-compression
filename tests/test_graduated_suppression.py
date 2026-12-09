@@ -113,3 +113,40 @@ def test_tier_zero_is_documented_boundary_not_emitted_by_graduation():
     suppressor.set_tier("t", 0, 300)
     decisions = suppressor.process(_signals(5))
     assert len(decisions) == 5  # everything suppressed: why 0 is out of design
+
+
+def _at(seconds):
+    from unittest.mock import patch
+    return patch("cascade_compression.cascade.dynamic_agents.time.monotonic", return_value=seconds)
+
+
+def test_dominant_noise_tier_window_outlives_the_default_window():
+    """A tier-3 window (3600s) must still suppress after the default 300s.
+    Expiry used to prune every entry at the default window, so a tiered type
+    delivered again after 5 minutes instead of an hour."""
+    suppressor = DominantNoiseSuppressor(window_seconds=300)
+    suppressor.add_noise_type("t")
+    suppressor.set_tier("t", 3600.0)
+    with _at(0):
+        assert suppressor.process(_signals(1)) == []
+    with _at(301):
+        later = suppressor.process(_signals(1))
+    assert len(later) == 1 and later[0].outcome == Outcome.SUPPRESS
+    with _at(3599):
+        assert len(suppressor.process(_signals(1))) == 1
+    with _at(3601):
+        assert suppressor.process(_signals(1)) == []  # window over: delivered
+
+
+def test_default_types_keep_the_default_window_beside_a_tiered_type():
+    """Retaining entries for a tiered type must not stretch untiered types."""
+    suppressor = DominantNoiseSuppressor(window_seconds=300)
+    suppressor.add_noise_type("t")
+    suppressor.add_noise_type("u")
+    suppressor.set_tier("t", 3600.0)
+    with _at(0):
+        assert suppressor.process(_signals(1, "t") + _signals(1, "u")) == []
+    t_sig, u_sig = _signals(1, "t")[0], _signals(1, "u")[0]
+    with _at(301):
+        out = suppressor.process([t_sig, u_sig])
+    assert [d.signal_id for d in out] == [t_sig.signal_id]  # t suppressed, u delivered
