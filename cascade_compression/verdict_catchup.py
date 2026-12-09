@@ -14,7 +14,11 @@ from . import verdict_receipts
 
 log = logging.getLogger(__name__)
 MAX_PAGE_SIZE = 500
-MAX_PAGES = 20
+# One poll must be able to clear a whole seed window: at the measured ~60
+# verdicts/s a 15 min window is ~54,000 rows, or 108 pages. The old budget of
+# 20 pages capped consumption at 10,000 rows per poll, which could never catch
+# up to arrival and could not certify inside MAX_AGE_MS.
+MAX_PAGES = 128
 MAX_BYTES = 2 * 1024 * 1024
 MAX_SEEN = 2000
 MAX_AGE_MS = 20 * 60 * 1000

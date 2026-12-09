@@ -46,6 +46,19 @@ Found by a 2026-11-17 review of the deployed instances. None of these are in
   only to the newest row actually observed, so a verdict written with an
   older timestamp and committed late is never skipped. Suite: 1,739 passed /
   3 skipped.
+- Give verdict catch-up a page budget and a clock that can outrun arrival.
+  Catch-up was spawned from the promotion cycle, which the request path gates
+  at `CASCADE_PROMOTION_INTERVAL_SECONDS` (default 300 s), and each poll walked
+  at most 20 pages of 500 rows. Measured on the deployed instance on
+  2026-12-09, the ledger emitted about 60 verdicts/s while catch-up consumed
+  10,000 rows per 300 s (about 33 rows/s): every cycle fell some 8,000 rows
+  further behind, and a backlog wider than about 11 minutes could not certify
+  inside the 20 minute freshness gate however long it ran. The page budget is
+  now 128 pages (64,000 rows, still `min(default, env)` so it can only be
+  lowered), and the service starts `start_verdict_poll_timer()`, which polls
+  every `CASCADE_VERDICT_POLL_INTERVAL_SECONDS` (default 30) on its own thread
+  instead of riding promotion. A larger backlog is cleared in one or two polls.
+  Suite: 1,744 passed / 3 skipped.
 
 ## 0.2.1rc1 - 2026-11-12
 

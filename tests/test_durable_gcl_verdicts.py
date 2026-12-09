@@ -261,7 +261,8 @@ def test_strict_without_state_withdraws_but_cannot_ack(start, ledger):
 def test_bounds_and_empty_continuation_fail_closed(start, ledger, monkeypatch):
     b = start()
     monkeypatch.setenv("CASCADE_VERDICT_PAGE_SIZE", "20000")
-    monkeypatch.setenv("CASCADE_VERDICT_MAX_PAGES", "20000")
+    # Pin the page budget this test exercises; the default is larger now.
+    monkeypatch.setenv("CASCADE_VERDICT_MAX_PAGES", "20")
     ledger.change = lambda p: dict(p, next_page_token="1", total_count=1)
     assert not b._poll_gcl_verdicts()
     assert ledger.calls[0]["page_size"] == "500" and not b._verdict_cursor

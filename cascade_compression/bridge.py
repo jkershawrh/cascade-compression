@@ -472,6 +472,11 @@ class CascadeBridge(LifecycleControls):
         self._verdict_seen_ids: Dict[str, None] = {}
         self._verdict_poll_running = False
         self._verdict_poll_lock = threading.Lock()
+        # Catch-up runs on its own timer (see start_verdict_poll_timer) rather
+        # than only when a promotion cycle happens to fire. Tests and the CLI
+        # construct a bridge without starting it.
+        self._verdict_poll_stop = threading.Event()
+        self._verdict_poll_timer_started = False
         self._defer_verdict_feedback_save = False
         self._verdict_mode = os.getenv("CASCADE_VERDICT_MODE", "strict").strip().lower()
         if self._verdict_mode not in {"strict", "legacy"}:
@@ -3177,7 +3182,8 @@ class CascadeBridge(LifecycleControls):
             self._mark_state_dirty()
             self._flush_memory_events()
             self._save_state(settle=True)
-            if self._ledger_url and not self._verdict_poll_running:
+            if (self._ledger_url and not self._verdict_poll_timer_started
+                    and not self._verdict_poll_running):
                 threading.Thread(
                     target=self._poll_gcl_verdicts, daemon=True,
                 ).start()
@@ -3241,6 +3247,48 @@ class CascadeBridge(LifecycleControls):
             return poll(self)
         finally:
             self._verdict_poll_lock.release()
+
+    def start_verdict_poll_timer(self):
+        """Poll verdict catch-up on its own clock, independent of promotion.
+
+        Catch-up used to be spawned from the promotion cycle, which the request
+        path gates at ``CASCADE_PROMOTION_INTERVAL_SECONDS`` (default 300 s).
+        One poll walks at most ``MAX_PAGES * page_size`` rows, so a page budget
+        tied to that cadence capped consumption at 10,000 rows / 300 s, about
+        33 rows/s. Measured on aap, the ledger emitted ~60 verdicts/s, so each
+        cycle fell ~8,000 rows further behind and any backlog wider than about
+        11 min could never certify inside the 20 min freshness gate. Running
+        catch-up on a short fixed interval removes that coupling; the page
+        budget (raised to 128 pages) lets one poll clear a full seed window.
+        """
+        if not self._ledger_url or self._verdict_poll_timer_started:
+            return False
+        try:
+            interval = float(
+                os.getenv("CASCADE_VERDICT_POLL_INTERVAL_SECONDS", "30"))
+        except ValueError:
+            interval = 30.0
+        interval = max(1.0, interval)
+        self._verdict_poll_timer_started = True
+
+        def _tick():
+            while not self._verdict_poll_stop.wait(interval):
+                if self._closed:
+                    return
+                try:
+                    self._poll_gcl_verdicts()
+                except Exception as exc:
+                    log.debug("Verdict poll failed: %s", str(exc)[:80])
+
+        try:
+            threading.Thread(
+                target=_tick, daemon=True, name="verdict-catchup",
+            ).start()
+        except Exception:
+            self._verdict_poll_timer_started = False
+            log.warning("Could not start verdict catch-up timer")
+            return False
+        return True
 
     def _sweep_stale_snapshot_temps(self,
                                    max_age_seconds: float = 3600.0) -> int:
@@ -3796,6 +3844,8 @@ class CascadeBridge(LifecycleControls):
             return
         self._closed = True
         self.enabled = False
+        # Wake the verdict timer so it does not wait out its interval.
+        self._verdict_poll_stop.set()
         for lock, timer_name in (
             (self._ledger_receipt_lock, "_ledger_receipt_retry_timer"),
             (self._ledger_memory_lock, "_ledger_memory_retry_timer"),

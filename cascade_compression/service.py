@@ -98,6 +98,7 @@ async def lifespan(app: FastAPI):
         ledger_token=os.getenv("CASCADE_LEDGER_TOKEN", ""),
     )
     _memory_archive = _bridge.memory_archive
+    _bridge.start_verdict_poll_timer()
     _memory_digest = digest_from_env()
     if _memory_archive:
         # Newly federated memories spool durably for the hourly digest.
