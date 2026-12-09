@@ -442,9 +442,59 @@ than as the class being new.
 `/health` on the replacement pod: 60 of 60 `200`, p50 1.96 ms, p95 91.36 ms, max 207.09 ms.
 
 No claim follows from these entries about qualification, and none of these figures is a
-qualification of the public artifact. Strict verdict catch-up remains behind by construction
-(window growth ~222/s against a ~33/s read rate), so `_verdict_authority_ready()` stays false
-and GCL suppression authority stays closed on these instances — a separate, still-open issue.
+qualification of the public artifact.
+
+**Correction to the verdict catch-up cause (2026-12-09).** The sentence that stood here said catch-up
+"remains behind by construction (window growth ~222/s against a ~33/s read rate)". Measurement
+contradicts that: the lag is not a rate race at all, it is a hard failure. `verdict_catchup_error` is
+`HTTPStatusError` on both instances and `verdict_checked_through` is 0, so no page has ever been
+committed. The watermarks are frozen at `1796722490721` = `2026-12-08T09:34:50Z` on aap (~33 h behind
+at the reading) and `1796756836824` = `2026-12-08T19:07:16Z` on k8s (~23 h), and `verdict_next_offset`
+sits at 391,500 and 580,000 respectively — offsets that never advance because every attempt dies
+before a commit.
+
+The failure is range width, not volume or paging. Probed from inside the aap pod against the gateway,
+a window ending now returns `200` up to 8 h (1 h 3.27 s, 2 h 3.63 s, 4 h 3.82 s, 6 h 5.65 s, 8 h
+7.68 s) and `500 Internal Server Error` from 12 h outward (12, 16, 20, 24, 28, 32 h), each failure at
+10.02–10.07 s. Reducing `page_size` to 1 does not help and neither does supplying `page_token=391500`;
+the failure tracks the span, not the page. The gateway returns the 500 from
+`/app/api/gateway.py:355 get_entries` → `_run_sync(c.query_page)` → gRPC `QueryEntries`, which raises
+`_InactiveRpcError` with `StatusCode.UNAVAILABLE` and `details = "unavailable"`. There is no timeout
+in the gateway code; the database has `statement_timeout = 10s`, and `ledger_entries` is 68,059,125
+rows / 149 GB, so the wide-range scan is cancelled server-side at exactly that bound. The gateway logs
+the gRPC error but `ledger-core` logs no corresponding line — its only recurring output is
+`background verification found invalid chain(s)` (`chains: 7`) every ~6 min.
+
+The consequence is a locked loop rather than a backlog: catch-up asks for `from_ts = watermark` to
+`to_ts = now` in a single range, the range only widens as the watermark stays put, and every retry is
+therefore larger than the one that just failed. It cannot recover by itself. `_verdict_authority_ready()`
+stays false and GCL suppression authority stays closed on these instances. The fix has to shorten the
+requested span — chunk to roughly 4–6 h per request with a progress commit after each, opening
+authority only at a fresh strict EOF — or make the server-side range query cheap enough to finish
+inside the statement timeout. Both are open; neither is in the deployed build.
+
+The statement that dies is the count, not the page. The gateway runs a `COUNT(*)` over the whole
+requested range and a `LIMIT/OFFSET` page read on every `/api/entries` call. Run directly against
+the database, a 12 h count of `audit.verdict` in that window is cancelled at 10 s while a 4 h count
+returned 623,043 rows in 2.54 s, and 1 h / 2 h returned 159,737 and 329,291 in 0.87 s and 1.35 s.
+Density at the time of reading was 4,910 verdicts in 60 s (about 82/s), so the ~33 h gap is close to
+9.6 M rows and the 12 h count alone is ~3.5 M.
+
+The page read has no index for this access path either. `EXPLAIN` of the exact query shape shows
+`Index Scan using idx_ledger_written_ts` with `Filter: entry_type LIKE 'audit.verdict%' AND agent_id =
+... AND source_id = ...`, i.e. it walks the window in `written_ts` order and fetches the heap for
+every candidate, because the only indexes are single-column (`entry_type`, `agent_id`, `source_id`,
+`written_ts`, `(entry_type, chain_position)`, `(entry_type, entry_hash)`, `(entry_type,
+idempotency_key)`) and the `entry_type` predicate is a parameterized `LIKE`, which a generic plan
+cannot turn into an index range. Measured on a 4 h window with `page_size=500`: offset 0 → 2.95 s,
+50,000 → 2.98 s, 200,000 → 3.58 s, 500,000 → 11.43 s, 1,000,000 → 7.73 s with the walk ending (56 of
+1,000,056 rows left). So a bounded chunk removes the fatal count, but progress at those offsets is
+already brushing the 10 s bound per page and the count is repeated on every page request, which is
+what makes the whole walk quadratic in the length of the window.
+
+None of this changes the client-side conclusion — the request must be bounded — but it means
+chunking alone converts a hard stall into a very slow crawl: at 500 rows per request and 20 requests
+per poll, the 9.6 M-row gap is about 960 polls, each committed with a state save.
 
 ### Status (2026-12-09, latest): one build across the fleet, and the roll was booked per instance
 
@@ -512,7 +562,9 @@ this entry does not explain. `dropped` sits 112 above the booked floor,
 the same class as the 478 boot eviction discards booked at the `17:32` boot, and the remainder of
 the distance from the booking is ingress received between the pair and the shutdown save. An exact
 equality check on a live instance therefore requires stopping it first, as aap was, or capturing
-the shutdown save from the PVC before the replacement starts. The k8s image also carries the two suppression commits. One of them, `07f4488`, changes a
+the shutdown save from the PVC before the replacement starts.
+
+The k8s image also carries the two suppression commits. One of them, `07f4488`, changes a
 docstring, two tests and `CHANGELOG.md` and touches no runtime path, so it cannot alter
 behaviour. The other, `2524d89`, is a real fix: `DominantNoiseSuppressor.process` expired every
 `_seen` entry at the 300 s default before consulting a type's own window, so a type holding tier 3
