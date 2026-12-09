@@ -300,6 +300,152 @@ discard destroyed siblings where multi-member records exist (`cascade-k8s`), it 
 about seven archive lifetimes after admission. No window is open; the ratios above are single
 302-second and 90-second samples at the timestamps given.
 
+### Status (2026-12-09): the snapshot paid for work the spool already held
+
+`cascade-k8s` was crash-looping and starving `/health` because every state write
+re-serialized the whole open classification working set, including the rows the durable spool
+already owned. The cost was measured before it was changed: two snapshots 34 s apart were
+99.89% byte-identical (11 rows added and 34 removed of 87,055), the file was 47.6 MB of JSON
+/ 14.26 MB gzipped, and `classifier_work.outstanding` alone was 25.9 MB of it.
+
+Attribution is py-spy only; no writer was inferred from timing. On the roll that paid one
+snapshot per verdict poll instead of one per page (`7ce92a7`), 4,797 samples put 42.7% in
+`_save_state`, reached 45.7% from `_state_save_tick`, verdict `_commit`/`_checkpoint` 5.7%.
+On the memory-handoff roll (`74ddedc`), 12,119 samples put `_save_state` at 35.9%, callers
+`_state_save_tick` 66.3%, `_stage_memory_events` 19.2% (from 48.5%), `_run_llm` 6.8%,
+verdict `_commit` 4.6% and `_checkpoint` 3.1%. `_run_promotion_cycle` appeared in 2 samples,
+so the residual burst was not the promotion cycle.
+
+Four things were fixed at their cause rather than relabelled:
+
+1. **Per-page amplification.** Strict verdict catch-up took a snapshot after every page, so a
+   poll of ten pages paid ten writes for one unit of durability. The poll is the unit:
+   `_consume_page` only applies rows and `_commit` writes once at EOF, page limit or abort.
+   Worst case is two strict snapshots per poll (one when no receipt is minted), and
+   `verdict_next_offset` advanced exactly 10,000 per cycle (330,000 → 350,000) as evidence the
+   work was still being done, not skipped.
+
+2. **Ack durability.** A completion marker may delete its spool row only after a snapshot that
+   actually contains it (`_acked_durable`). An in-memory marker is not durable, so the row
+   replays instead: at worst a duplicate classification, never a silent loss. A `close()` flush
+   was tried and reverted because it re-recorded an admission whose save had explicitly failed,
+   turning a counted loss into phantom work.
+
+3. **The memory handoff.** A snapshot contains a prefix of stream positions, not merely what
+   was pending when it was written, so `_handoff_offset + pending` is invariant under a
+   transfer and one snapshot licenses many transfers; replay is idempotent through the
+   `memory-source:{source_id}` offset in the durable queue. The transfer is capped at the
+   covered prefix because transferring beyond what was made durable is wrong, not merely
+   wasteful.
+
+4. **The spool index mirror.** A spooled row is replayed from the spool, so the snapshot only
+   has to record that its admission was already counted and how many signals the count covered.
+   Spooled work is now `work_id → signal count` plus an inflight marker; rows the spool does not
+   own are still carried whole. Counts, not identity alone: coalescing folds signals into
+   existing rows (3.06 signals per row measured here), and `enqueued` is per signal, so
+   membership-only would have undercounted every post-snapshot fold. Measured on the same
+   snapshot: 47.6 MB → 26.3 MB of JSON, 14.26 MB → 6.97 MB gzipped.
+
+The write cadence was counted the same way each time — state-file mtime+size polled every
+0.25 s over a 330 s window on `cascade-k8s` — and it falls across the four rolls: 57 writes
+before any of these fixes, 31 after the verdict fix (`7ce92a7`), 23–25 after the memory
+handoff (`74ddedc`), 19 and then 25 in two windows on the `d78917c` pod. The count alone is
+not a stable metric: it moves with verdict polls and `_run_llm` traffic, so two windows of the
+same build disagree. What is stable is the size of each write and the time spent making it.
+
+After the `d78917c` roll (replaced 2026-12-09T16:46:02Z, pod started 16:47:03Z, 0 restarts
+through 17:17Z), the on-disk snapshot is 6.92–7.16 MB instead of ~14.3 MB, its `outstanding`
+list is empty, and it records 86,905 spooled work ids covering 265,273 signals with 673
+inflight. The image is
+`cascade-oss-d78917c@sha256:de24c2141ad1832a54c28b5e89e8e56678fce0d3e27494b6839900123b993d47`,
+built by Binary BuildConfig `cascade-oss-d78917c-2` from a `git archive` of commit `d78917c`;
+that commit is now on `origin/fix/spool-adoption`, so the running digest traces to a pushed
+commit rather than to a local tree.
+
+`/health` was measured twice on that pod. Twenty calls gave 20 of 20 `200` with p50 2.45 ms and
+max 101.76 ms. A 200-call run at 50 ms spacing gave p50 1.6 ms, p95 44.33 ms, p99 121.89 ms and
+max 133.7 ms, with 8 calls above 50 ms; all 8 read the same state-file mtime (`17:17:55Z`), so
+the tail is the snapshot write blocking the loop for roughly 130 ms, not a starved probe.
+
+Attribution on the running `d78917c` pod (py-spy, 100 Hz, 5,784 samples, 120 s) puts 24.0% of
+sampled time in the save family, down from 42.7% and then 35.9% on the two preceding rolls
+measured the same way, of which 23.4 points are inside `_save_state_locked`. The entry points
+are named rather than inferred from gaps: `_state_save_tick` 16.8%, verdict `_checkpoint` 3.3%
+and `_commit` 2.2%, `_run_llm` 1.6%, completion `apply` 0.0%. The clock is therefore the largest
+single writer but not the whole residual — the short gaps in both windows are verdict and
+`_run_llm` saves. The save family is still a quarter of sampled time at 7 MB, and three of the
+hottest frames are scans over the 87k open rows (`_expire_durable_locked` 5.7%,
+`_llm_oldest_queue_age_seconds` 5.2%, `DurableQueue.expire` 4.6%); both remain open levers, not
+things this entry claims to have fixed.
+
+Two bookings are recorded rather than rounded away. The restart inherited
+`in_flight` 1,943,274 with `unattributed` 1,940,593 and `reconciled: false`, and those figures
+were **identical** before and after the restore, so the new snapshot shape introduced no new
+residual. The roll also discarded 830 retained classifications because the classifier identity
+is derived from the build, and `dropped` moved +916 across the boot; that is the counted cost
+of changing the identity, not work that vanished.
+
+### Status (2026-12-09, later): the count-based restore was read back from a real pair
+
+The `d78917c` pod at 16:47 booted from a snapshot written by the previous build, so it restored the
+legacy shape with `outstanding` rows. The new shape — `work_id → signal count`, no `outstanding` —
+had never been restored by a real process. Two attempts to verify it outside the cluster are
+recorded as void rather than as results: the first copied the spool with `cat` from a live SQLite
+file in journal mode `delete` and opened as `database disk image is malformed`; the second
+predicted against a snapshot re-copied later than the spool backup it was paired with, so its
+"missing 715 / short 531 / dropped +1,503" measured capture skew, not restore behaviour.
+
+The pairs used from that point were taken in one in-pod pass — snapshot first, then `sqlite3`
+`backup()` of the spool — with the skew recorded. On the pair at `17:27:08Z` (skew 0.159 s,
+`sha256:cf3a0243…`) an independent recomputation from the raw rows and a restore of the same data
+agree exactly: 86,846 staged rows and 265,405 signals, identical to the spool copy; 0 missing and
+0 short; `enqueued` 10,155,295 + 992 = 10,156,287; `in_flight` 1,945,874 − 2,963 = 1,942,911;
+`unattributed` 1,940,593 unchanged. A second restore of the same pair is bit-identical on all six
+counters, and 192 tests over the spool, durable-queue, restore and completion paths pass.
+
+One term is not restore arithmetic: the buffer byte cap. `_complete_durable_restore` re-enters RAM
+and `_enforce_llm_buffer_limit_locked` sheds to `CASCADE_LLM_BUFFER_BYTES`, which is unset in the
+deployment and therefore 128 MiB against 108.0 MiB of spool payload plus per-entry overhead. That
+shed books `dropped`, and it is the whole of the residual 568 on that pair (78 on the booked pair,
+which sat lower under the cap), with `queued` short by the same count. The cap was left as it is:
+the instance had dropped 9.54 M signals lifetime under backpressure, so a deeper buffer would
+lengthen the queue and the next replay, not the read rate.
+
+Two limits are recorded with the result. Rows the snapshot does not name are replayed as fresh
+admissions — 848 rows / 1,010 signals on the booked pair, plus 39 from folds — but admission
+increments `enqueued` before the spool write commits, so those signals are already inside the
+snapshot's `enqueued` and each restart over-counts it by that amount, about 0.2% of queue depth.
+Counting them stays the conservative choice: a process that died before writing a snapshot leaves
+the same shape behind, and the restore cannot tell the two apart. `unattributed` is unmoved
+because `queued` rises with it.
+
+The production restart was booked before it was issued. At `17:31:54Z` the pod
+`cascade-k8s-7f67d679c9-vg6kf` held a snapshot from `17:31:21Z` (spool backup 0.177 s later,
+86,493 rows, `quick_check ok`, `uncommitted_changes` 0), and a dry run of that exact pair
+reproduced the booked `enqueued` 10,158,198, `in_flight` 1,942,911, `classified` 279,069 and
+`failed` 74,891 exactly. The replacement pod `cascade-k8s-7679d45b76-8x8g2` started
+`17:32:30Z`, was ready `17:32:58Z` (28 s) and had 0 restarts through `17:35Z`. It logged zero
+`cannot replay` warnings, so every row the snapshot named was found, and `unattributed` was
+1,940,593 straight after the restore, identical to before it. The snapshot it wrote at
+`17:33:11Z` is 7,103,869 bytes with `outstanding` empty, 86,279 spooled ids carrying integer
+counts and 1,386 inflight markers: the new shape, written and read back after a second restart.
+
+The booked cost of exercising it: `dropped` and `dropped_in_flight` each rose 637 between the
+booked snapshot and the first post-restart snapshot. The pod log over its first ~100 s records 478
+of that as completions whose linked memories had been capacity-evicted before application — 277
+records / 445 members discarded whole, plus 33 per-member discards — and the dry run measured 78
+as buffer-cap shedding on the same pair. That split is a bound, not an attribution; the live pod
+was not instrumented to separate the streams. The 16:47 boot logged none of the eviction-discard
+class, which reads as the identity change having discarded that journal wholesale first, rather
+than as the class being new.
+
+`/health` on the replacement pod: 60 of 60 `200`, p50 1.96 ms, p95 91.36 ms, max 207.09 ms.
+
+No claim follows from these entries about qualification, and none of these figures is a
+qualification of the public artifact. Strict verdict catch-up remains behind by construction
+(window growth ~222/s against a ~33/s read rate), so `_verdict_authority_ready()` stays false
+and GCL suppression authority stays closed on these instances — a separate, still-open issue.
+
 ## What the historical evidence supports
 
 | Evidence | Bounded observation | Limit |
