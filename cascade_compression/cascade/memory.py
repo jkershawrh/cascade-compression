@@ -975,6 +975,16 @@ class MemoryArchive:
         This delegates to `_admission_decision()` with one representative
         event, so the queue and readiness cannot drift apart again.
         """
+        return self._audit_admission_closed_unlocked()
+
+    def _audit_admission_closed_unlocked(self):
+        """`audit_admission_closed` without taking the archive lock.
+
+        Same rule, same arithmetic; the caller accepts a marginally stale read
+        in exchange for not queueing behind `store()`, `to_dict()` or
+        `consolidate()`. The liveness path uses this (see `health_snapshot`);
+        anything that must be atomic with the buffer keeps the locked call.
+        """
         if not self._audit_backpressure:
             return False
         admitted, _ = self._admission_decision(
@@ -1014,6 +1024,35 @@ class MemoryArchive:
             "headroom_bytes": max(0, self._event_max_bytes - self._event_bytes),
             "admission_floor_bytes": self._admission_floor_bytes(),
             "binding_limit": self._binding_limit(),
+        }
+
+    def health_snapshot(self):
+        """Lock-free capacity and gate reading for the liveness path.
+
+        Everything `/health` reports about this buffer comes from here. The
+        locked accessors (`pending_event_count`, `audit_capacity`,
+        `audit_admission_closed`) share ``_lock`` with `store()`, `to_dict()`
+        and `consolidate()`, so a probe asking for them queued behind whatever
+        the archive was doing. Measured on cascade-k8s 2026-12-09: `/health`
+        ran at 0.72 s p50 while the instance was idle, and three consecutive
+        5 s liveness timeouts during an ingress burst restarted the pod (exit
+        137, booking 0).
+
+        Every field here is a scalar the writer already maintains — ``len()``
+        on a dict and int reads are atomic under the GIL — so an unlocked read
+        can be marginally stale but never torn. Reporting only: admission is
+        still enforced by the locked rule, in `_queue_events()`.
+        """
+        pending = len(self._events)
+        return {
+            "pending": pending,
+            "pending_max": self._event_max_pending,
+            "bytes": self._event_bytes,
+            "bytes_max": self._event_max_bytes,
+            "headroom_bytes": max(0, self._event_max_bytes - self._event_bytes),
+            "admission_floor_bytes": self._admission_floor_bytes(),
+            "binding_limit": self._binding_limit(),
+            "admission_closed": self._audit_admission_closed_unlocked(),
         }
 
     @_archive_locked

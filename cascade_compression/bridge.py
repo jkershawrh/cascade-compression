@@ -731,7 +731,7 @@ class CascadeBridge(LifecycleControls):
         # answered 200, because the advertised entry count still showed
         # headroom on a full 16 MB byte budget.
         if (self.memory_archive is not None
-                and self.memory_archive.audit_admission_closed()):
+                and self.memory_archive.health_snapshot()["admission_closed"]):
             blocked.append("memory_audit_backpressure")
         capacity = self._memory_source_capacity()
         gate = self._completion_gate
@@ -753,7 +753,7 @@ class CascadeBridge(LifecycleControls):
             "classification_completion_drain_reason": gate["reason"] or None,
             "classification_completion_drain_at": gate["at"],
             "classifier_recovery_error": self._classifier_recovery_error or None,
-            "memory_audit_source_pending": self._memory_source_pending(),
+            "memory_audit_source_pending": capacity["pending"],
             "memory_audit_source_pending_max": capacity["pending_max"],
             "memory_audit_source_bytes": capacity["bytes"],
             "memory_audit_source_bytes_max": capacity["bytes_max"],
@@ -2697,7 +2697,8 @@ class CascadeBridge(LifecycleControls):
             return {"pending": 0, "pending_max": 0, "bytes": 0, "bytes_max": 0,
                     "headroom_bytes": 0, "admission_floor_bytes": 0,
                     "binding_limit": None}
-        return self.memory_archive.audit_capacity()
+        # advisory: admit can block a report, never the reverse
+        return self.memory_archive.health_snapshot()
 
     def _stage_memory_events(self):
         if not self.memory_archive or not self._ledger_url:

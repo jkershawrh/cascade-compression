@@ -205,6 +205,7 @@ class DurableLedgerQueue:
                     (rejected,),
                 )
             connection.commit()
+        self._count_cache = None
         return admitted, len(encoded)
 
     def peek(self, limit: int) -> List[QueueItem]:
@@ -258,13 +259,35 @@ class DurableLedgerQueue:
                 values,
             )
             connection.commit()
-            return cursor.rowcount
+        self._count_cache = None
+        return cursor.rowcount
+
+    #: How long ``count()`` may answer from cache. This is a *reporting* count
+    #: (``/health`` renders it as ledger_memory_pending); the admission gate is
+    #: ``MemoryArchive.audit_admission_closed``, which reads the buffer bounds
+    #: directly, so a short window of staleness cannot admit past a bound.
+    COUNT_CACHE_SECONDS = 1.0
 
     def count(self) -> int:
+        """Pending event count, cached briefly.
+
+        ``/health`` asks for this on every probe. Once uncached it opened a new
+        SQLite connection and ran ``SELECT COUNT(*)`` over the whole
+        ``ledger_events`` table each time, which on a 27.9 MB spool is a file
+        open plus a full scan taken while the drain may hold ``BEGIN
+        IMMEDIATE``. Writers invalidate the cache, so the only staleness is a
+        count that was already about to change.
+        """
+        cached = getattr(self, "_count_cache", None)
+        now = time.monotonic()
+        if cached is not None and now - cached[0] < self.COUNT_CACHE_SECONDS:
+            return cached[1]
         with closing(self._connect()) as connection:
-            return int(connection.execute(
+            value = int(connection.execute(
                 "SELECT COUNT(*) FROM ledger_events"
             ).fetchone()[0])
+        self._count_cache = (now, value)
+        return value
 
     def oldest_age_seconds(self) -> float:
         with closing(self._connect()) as connection:
@@ -364,6 +387,16 @@ class DurableQueue:
             self._db.execute("INSERT OR IGNORE INTO spool_identity VALUES (1, hex(randomblob(16)))")
             self.identity = self._db.execute("SELECT identity FROM spool_identity").fetchone()[0]
             self._db.commit()
+            # Live counters, seeded once at open and maintained by the writers
+            # that change the table. ``stats()`` is on the liveness path, so it
+            # must not scan; see its docstring for the incident this fixes.
+            count, size = self._db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(size),0) FROM work"
+            ).fetchone()
+            self._pending_entries = int(count)
+            self._pending_bytes = int(size)
+            self._counters_cache = dict(
+                self._db.execute("SELECT name,value FROM counters"))
         except Exception:
             if hasattr(self, "_db"):
                 self._db.close()
@@ -376,18 +409,25 @@ class DurableQueue:
             "ON CONFLICT(name) DO UPDATE SET value=value+excluded.value",
             (name, amount),
         )
+        # Copy-on-write so an unlocked reader always copies a stable dict.
+        updated = dict(self._counters_cache)
+        updated[name] = updated.get(name, 0) + amount
+        self._counters_cache = updated
 
     def expire(self, *, protected=()) -> set:
         """Delete TTL-expired rows and return their identifiers."""
         with self._mutex, self._db:
             cutoff = time.time() - self.ttl_seconds
-            expired = {row[0] for row in self._db.execute(
-                "SELECT id FROM work WHERE born < ?", (cutoff,))}
-            expired.difference_update(protected)
+            expired = {str(row[0]): int(row[1]) for row in self._db.execute(
+                "SELECT id,size FROM work WHERE born < ?", (cutoff,))}
+            for keep in protected:
+                expired.pop(str(keep), None)
             if expired:
                 self._db.executemany("DELETE FROM work WHERE id=?", ((k,) for k in expired))
+                self._pending_entries = max(0, self._pending_entries - len(expired))
+                self._pending_bytes = max(0, self._pending_bytes - sum(expired.values()))
                 self._count("expired", len(expired))
-            return expired
+            return set(expired)
 
     def apply(self, changes: dict) -> bool:
         """One transaction per ingress batch; failure leaves old work intact."""
@@ -419,6 +459,10 @@ class DurableQueue:
                 ).fetchone()
                 if count > self.max_entries or size > self.max_bytes:
                     raise ValueError("spool capacity exceeded")
+            # Committed: publish the exact totals this batch computed so
+            # stats() never has to scan for them.
+            self._pending_entries = int(count)
+            self._pending_bytes = int(size)
             self.healthy = True
             return True
         except (sqlite3.Error, ValueError, TypeError, KeyError):
@@ -449,17 +493,48 @@ class DurableQueue:
             return entries
 
     def stats(self) -> dict:
+        """O(1) snapshot from live counters; takes no lock and does no I/O.
+
+        ``/health`` calls this every readiness (10 s) and liveness (30 s)
+        interval. It used to run ``SELECT COUNT(*), SUM(size)`` under
+        ``_mutex`` — the same lock ``apply()`` holds across payload
+        serialization and a ``synchronous=FULL`` commit — and read the
+        counters table, so probe latency was a function of ingress traffic.
+        Measured on cascade-k8s 2026-12-09: the scan alone cost 37 ms at 69.6k
+        rows and 113.8 MB, health sat at 0.72 s p50 while idle, and three
+        consecutive 5 s liveness timeouts during an ingress burst restarted
+        the pod (exit 137). The writers that change ``work`` publish the exact
+        totals they computed, so this reads memory only.
+
+        Int reads are atomic in CPython and ``_counters_cache`` is replaced
+        copy-on-write, so no lock is needed to get a consistent snapshot.
+        Use ``recount()`` to verify the counters against disk.
+        """
+        return {"enabled": True, "healthy": self.healthy,
+                "pending_entries": self._pending_entries,
+                "payload_bytes": self._pending_bytes,
+                "write_failures": self.failures,
+                "ttl_seconds": self.ttl_seconds,
+                "max_entries": self.max_entries, "max_bytes": self.max_bytes,
+                "counters": dict(self._counters_cache)}
+
+    def recount(self) -> dict:
+        """Recompute the live counters from disk and return them.
+
+        For verification and recovery, not for the liveness path: this is the
+        scan ``stats()`` performs at open, and it takes the write mutex.
+        """
         with self._mutex:
             count, size = self._db.execute(
                 "SELECT COUNT(*), COALESCE(SUM(size),0) FROM work"
             ).fetchone()
-            return {"enabled": True, "healthy": self.healthy,
-                    "pending_entries": count, "payload_bytes": size,
-                    "write_failures": self.failures,
-                    "ttl_seconds": self.ttl_seconds,
-                    "max_entries": self.max_entries, "max_bytes": self.max_bytes,
-                    "counters": dict(
-                        self._db.execute("SELECT name,value FROM counters"))}
+            self._pending_entries = int(count)
+            self._pending_bytes = int(size)
+            self._counters_cache = dict(
+                self._db.execute("SELECT name,value FROM counters"))
+            return {"pending_entries": self._pending_entries,
+                    "payload_bytes": self._pending_bytes,
+                    "counters": dict(self._counters_cache)}
 
     def close(self):
         with self._mutex:

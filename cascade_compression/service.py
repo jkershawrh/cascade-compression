@@ -263,10 +263,18 @@ def health():
     snapshot_healthy = getattr(_bridge, "_state_healthy", None) if _bridge else None
     enabled = bool(_bridge and _bridge.enabled)
     spool = getattr(_bridge, "_durable_queue", None) if _bridge else None
-    queue_health = (
-        spool.stats() if spool is not None
-        else {"enabled": False, "healthy": True}
-    )
+    if spool is not None:
+        try:
+            queue_health = spool.stats()
+        except Exception as exc:  # reported, never raised: see `admission` below
+            # Unknown detail is not an unhealthy spool: fall back to the flag
+            # the writers maintain, so a failing *report* cannot take the
+            # liveness contract down with it.
+            queue_health = {"enabled": True,
+                            "healthy": getattr(spool, "healthy", True),
+                            "probe_error": f"{type(exc).__name__}: {exc}"}
+    else:
+        queue_health = {"enabled": False, "healthy": True}
     queue_health["memory_checkpoint_healthy"] = getattr(
         _bridge, "_durable_memory_checkpoint_healthy", True,
     ) if _bridge else True
@@ -274,10 +282,19 @@ def health():
     # Reported, never enforced here: liveness must not fail because admission
     # is closed. /ready decides that, so the platform de-routes a blocked
     # instance rather than restarting it into the same state.
-    admission = (
-        getattr(_bridge, "admission_state", None)()
-        if _bridge is not None and hasattr(_bridge, "admission_state") else None
-    )
+    try:
+        admission = (
+            getattr(_bridge, "admission_state", None)()
+            if _bridge is not None and hasattr(_bridge, "admission_state")
+            else None
+        )
+    except Exception as exc:
+        # A reporting read that raises means the detail is unavailable, not
+        # that the process is wedged. Raising here answered 500, which the
+        # kubelet reads as a failed probe and restarts -- the wrong response
+        # for a liveness contract on an instance whose snapshot is intact.
+        admission = {"open": False, "blocked_by": ["probe_error"],
+                     "probe_error": f"{type(exc).__name__}: {exc}"}
     if _bridge is None:
         status, code = "not_ready", 503
     elif snapshot_healthy is False:
