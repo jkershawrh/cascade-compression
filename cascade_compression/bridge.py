@@ -567,6 +567,23 @@ class CascadeBridge(LifecycleControls):
         self._ledger_memory_handoff_blocked = None
         self._ledger_memory_handoff_blocked_logged = False
         self._ledger_memory_handoff_stall = None
+        # How far the last completed snapshot reaches into the audit event
+        # stream: ``handoff_offset`` plus the events it was written with. It is
+        # not the same thing as "nothing is pending" -- a transfer moves the
+        # offset and the pending list by the same amount, so the stream
+        # position ``offset + pending`` does not move at all. That invariance is
+        # what makes one snapshot license many transfers: it contains a *prefix*
+        # of stream positions, and replaying that prefix is idempotent because
+        # ``_enqueue_prefix`` skips rows the store's ``memory-source:{id}``
+        # progress key already holds.
+        #
+        # The limit matters. A transfer may never advance the offset past this
+        # mark, or a crash would restore an archive whose position trails the
+        # store's progress key; the next events appended would then collide with
+        # positions the key already claims and be skipped as replays. So staging
+        # pays a checkpoint only for events beyond the mark, and removes at most
+        # up to it.
+        self._memory_handoff_covered = 0
         # A repeat at identical occupancy is paced rather than latched: the
         # event that cannot fit is inside the source, not the store, so waiting
         # for the occupancy to change would never retry it at all.
@@ -2848,16 +2865,33 @@ class CascadeBridge(LifecycleControls):
                     cap, self._memory_source_pending(),
                 )
             return True
-        # Keep the same lock order as process/snapshot. The source checkpoint
-        # precedes removal; crashes can replay a prefix, never silently lose it.
+        # Keep the same lock order as process/snapshot. Removal is licensed by a
+        # snapshot that contains the removed prefix; crashes can replay it,
+        # never silently lose it.
         with self._lifecycle_lock, self._ledger_memory_lock, self._llm_queue_lock, self.memory_archive._lock:
             if not self._memory_source_pending():
                 return True
             try:
+                # One checkpoint per covered prefix, not one per batch. Every
+                # transfer moves the offset and the pending list equally, so the
+                # stream position never advances past the last snapshot by
+                # transferring; only a new event does. ``limit`` is capped at the
+                # covered prefix for the same reason: moving beyond it would
+                # leave the store's progress key ahead of any snapshot, and the
+                # events appended after a crash would collide with positions
+                # that key already claims (see ``_memory_handoff_covered``).
+                covered = None
                 if self._state_file:
-                    self._mark_state_dirty()
-                if self._state_file and not self._save_state():
-                    raise RuntimeError("memory event checkpoint failed")
+                    covered = (self._memory_handoff_covered
+                               - self.memory_archive._handoff_offset)
+                    if covered <= 0:
+                        self._mark_state_dirty()
+                        if not self._save_state():
+                            raise RuntimeError("memory event checkpoint failed")
+                        covered = (self._memory_handoff_covered
+                                   - self.memory_archive._handoff_offset)
+                    if covered <= 0:
+                        raise RuntimeError("memory handoff coverage did not advance")
                 def accept(events):
                     if self._ledger_memory_store:
                         return self._ledger_memory_store.accept_memory_prefix(
@@ -2873,7 +2907,10 @@ class CascadeBridge(LifecycleControls):
                         count += 1
                     self._ledger_memory_pending.extend(events[:count])
                     return count
-                moved = self.memory_archive.transfer_events(accept, limit=self._ledger_memory_batch_size)
+                limit = self._ledger_memory_batch_size
+                if covered is not None:
+                    limit = min(limit, covered)
+                moved = self.memory_archive.transfer_events(accept, limit=limit)
                 if not moved:
                     # The probe said there was room and the accept still took
                     # nothing (an event larger than the remaining byte budget,
@@ -2892,7 +2929,13 @@ class CascadeBridge(LifecycleControls):
                 self._ledger_memory_handoff_blocked_logged = False
                 if self._state_file:
                     self._mark_state_dirty()
-                if self._state_file and not self._save_state():
+                # Settle, not strict: the prefix that just left the source is
+                # still inside the snapshot above, and replaying it is
+                # idempotent, so persisting the shrunken pending list is an
+                # optimization. One it must not skip forever -- the changed
+                # fingerprint guarantees a trailing write -- but not a second
+                # serialization in the same episode.
+                if self._state_file and not self._save_state(settle=True):
                     raise OSError("memory handoff checkpoint failed")
                 self._ledger_memory_handoff_healthy = True
                 return True
@@ -3013,10 +3056,12 @@ class CascadeBridge(LifecycleControls):
                     completion.resume(self, shed=True)
                 except Exception as exc:
                     log.warning("Periodic completion drain failed: %s", exc)
-            # Hand the buffer over first. ``_stage_memory_events`` checkpoints
-            # the source before it removes a byte, so a tick that hands work off
-            # has already made those bytes durable and does not need a second
-            # serialization of the same state afterwards.
+            # Hand the buffer over first. ``_stage_memory_events`` leaves every
+            # byte it removes either in a snapshot or in the store's committed
+            # prefix, so a tick that hands work off does not need a second
+            # serialization of the same state afterwards -- and when it deferred
+            # that settlement, the fingerprint change has already armed the
+            # trailing write.
             handed_off = self._ledger_url and bool(
                 self._memory_source_pending()
                 or self._ledger_memory_pending_count()
@@ -3407,6 +3452,12 @@ class CascadeBridge(LifecycleControls):
                      for key, values in list(self._activated_contexts.items())},
                     dict(self._context_activation_timestamps),
                 )
+            # Serialize the archive once, then measure the handoff coverage from
+            # exactly the bytes being written. Re-reading the live archive after
+            # the write would race a concurrent transfer and claim coverage for
+            # events this snapshot does not contain.
+            archive_state = (self.memory_archive.to_dict()
+                             if self.memory_archive else None)
             state = {
                 "version": 5,
                 "qualification_revision": REVISION,
@@ -3466,7 +3517,7 @@ class CascadeBridge(LifecycleControls):
                     "signals_processed": self.stats.signals_processed,
                     "llm_classified": self.stats.llm_classified,
                 },
-                "memory_archive": self.memory_archive.to_dict() if self.memory_archive else None,
+                "memory_archive": archive_state,
             }
             if self._state_compression == "none":
                 atomic_snapshot(self._state_file, state)
@@ -3475,6 +3526,12 @@ class CascadeBridge(LifecycleControls):
                                 compression=self._state_compression)
             self._state_healthy = True
             self._save_failures = 0
+            # Only now, with the bytes committed, may the handoff treat them as
+            # covered. A failed write leaves the previous mark in place, so the
+            # next transfer still pays a checkpoint for its prefix.
+            self._memory_handoff_covered = (
+                archive_state["handoff_offset"] + len(archive_state["pending_events"])
+                if archive_state is not None else 0)
             return True
         except Exception as e:
             # A transient serialization race (e.g. a dict mutated during
@@ -3627,6 +3684,15 @@ class CascadeBridge(LifecycleControls):
                     self.memory_archive._max_capacity, self._memory_max)
                 self.memory_archive._rejection_max = (
                     self.memory_archive._max_capacity * 2)
+            # A restored archive inherits exactly the coverage its snapshot was
+            # written with, so a restart does not immediately re-checkpoint a
+            # prefix that is already on disk. It is measured from the snapshot
+            # dict, not the live archive: anything queued after this point is
+            # not in those bytes and must not be treated as covered.
+            self._memory_handoff_covered = (
+                memory_data.get("handoff_offset", 0)
+                + len(memory_data.get("pending_events", []))
+                if memory_data and self.memory_archive is not None else 0)
 
             self._promote_orphaned_noise_types()
             # Complete the spool restore before persisting interrupted-work
