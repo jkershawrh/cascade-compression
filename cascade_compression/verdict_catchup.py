@@ -79,6 +79,22 @@ def _bootstrap_floor():
     return int((time.time() - hours * 3600) * 1000)
 
 
+def _span_ms():
+    """Longest range one request may ask for.
+
+    The ledger counts the whole requested range before it returns a page, and
+    its database cancels a statement at 10 s. A catch-up that asked for
+    ``watermark → now`` therefore failed on an instance that was days behind,
+    never committed, and asked for a wider range on the next poll. A bounded
+    span makes every request answerable, and the floor still moves only to the
+    newest row actually observed, so a late-visible verdict is not skipped.
+    """
+    hours = float(os.getenv("CASCADE_VERDICT_MAX_SPAN_HOURS", "4") or "0")
+    if not math.isfinite(hours) or hours <= 0:
+        raise ValueError("invalid CASCADE_VERDICT_MAX_SPAN_HOURS")
+    return int(hours * 3600 * 1000)
+
+
 def _cursor(bridge):
     floor = bridge._verdict_watermark
     floor = _ms(0 if floor is None or floor == "" else floor)
@@ -86,7 +102,13 @@ def _cursor(bridge):
         floor = _bootstrap_floor()
     saved = bridge._verdict_cursor
     if saved is None:
-        return dict(version=1, from_ts=floor, to_ts=int(time.time() * 1000),
+        # A zero floor means "no watermark": the historical behaviour is a
+        # request from the epoch to now, and only the bootstrap-hours lever
+        # narrows it. Capping that at span hours would ask for a window in
+        # 1970 and never move, so the cap applies to a real backlog only.
+        now = int(time.time() * 1000)
+        return dict(version=1, from_ts=floor,
+                    to_ts=now if floor == 0 else min(now, floor + _span_ms()),
                     page_size=_limit("CASCADE_VERDICT_PAGE_SIZE", MAX_PAGE_SIZE),
                     offset=0, total=None, high_ts=floor)
     if not isinstance(saved, dict) or set(saved) != {
@@ -452,6 +474,10 @@ def poll(bridge):
                         raise
                     if cursor is None:
                         # The only evidence that opens suppression authority.
+                        # The floor is the newest row actually observed, never
+                        # the end of the requested window: a verdict written
+                        # with an older timestamp can become visible after this
+                        # read, and moving past it would skip it.
                         _commit(bridge, None, high_ts, scope, seen, db, pending)
                         if not strict:
                             raise Incomplete("legacy_negative_only")

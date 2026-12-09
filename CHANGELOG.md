@@ -36,6 +36,16 @@ Found by a 2026-11-17 review of the deployed instances. None of these are in
   Behaviour change: tier-3 dominant-noise types are suppressed for the full
   hour (about 12 times fewer deliveries than before). Suite: 1,626 passed /
   7 skipped.
+- Bound the verdict catch-up window. Strict catch-up asked for
+  `watermark → now` in one range, and the ledger counts the whole range
+  before it returns a page, so an instance more than about 8 hours behind
+  had every request cancelled at the database's 10 s statement timeout. The
+  watermark never advanced, so each retry asked for a wider range than the
+  one that had just failed. A request is now capped at
+  `CASCADE_VERDICT_MAX_SPAN_HOURS` (default 4), and the floor still advances
+  only to the newest row actually observed, so a verdict written with an
+  older timestamp and committed late is never skipped. Suite: 1,739 passed /
+  3 skipped.
 
 ## 0.2.1rc1 - 2026-11-12
 
