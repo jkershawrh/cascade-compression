@@ -602,3 +602,99 @@ def test_a_pruned_receipt_cannot_resurrect_a_demotion_after_restart(start, ledge
     assert b._poll_gcl_verdicts()
     # The window starts at the durable floor, so the pruned entry is unreachable.
     assert b._fn_count == 0 and b.get_verdict_receipt("old") is None
+
+
+def test_a_multi_page_poll_pays_two_snapshots_not_two_per_page(start, ledger, monkeypatch):
+    """The 2026-12-09 write bursts: one full archive snapshot per page.
+
+    py-spy on cascade-k8s (image 9444ce9) put 65.5 % of samples inside
+    ``_save_state``, dominated by ``_poll_gcl_verdicts -> poll ->
+    _consume_page -> _checkpoint``: a page-budget walk of 20 pages paid a
+    receipt snapshot and a cursor snapshot per page. A snapshot is 59,131,766
+    bytes of JSON (~14.5 MB gzipped, ~2 s of GIL), so that walk was ~80 s of
+    interpreter time per 300 s cycle and starved /health.
+    """
+    monkeypatch.setenv("CASCADE_VERDICT_PAGE_SIZE", "1")
+    monkeypatch.setenv("CASCADE_VERDICT_MAX_PAGES", "20")
+    b = start()
+    ts = now_ms() - 60000
+    b._verdict_watermark = ts - 1
+    ledger.rows = [verdict(str(i), ts) for i in range(5)]
+    from unittest.mock import Mock
+    saves = Mock(wraps=b._save_state)
+    monkeypatch.setattr(b, "_save_state", saves)
+    assert b._poll_gcl_verdicts()
+    # Five receipt-bearing pages cost two writes: one that records the effects
+    # under the replayable cursor, one that publishes the end of the walk.
+    assert saves.call_count == 2
+    # Nothing may ride the coalescing window here: both halves are strict.
+    assert all(call.kwargs == {} for call in saves.call_args_list)
+    assert [b.get_verdict_receipt(str(i))["verdict"] for i in range(5)] == ["FAILS"] * 5
+    assert b._fn_count == 5
+
+
+def test_a_page_limited_poll_pays_two_snapshots_for_the_whole_walk(start, ledger, monkeypatch):
+    """The production shape: a walk that never reaches EOF still costs two."""
+    monkeypatch.setenv("CASCADE_VERDICT_PAGE_SIZE", "1")
+    monkeypatch.setenv("CASCADE_VERDICT_MAX_PAGES", "3")
+    b = start()
+    ts = now_ms() - 60000
+    b._verdict_watermark = ts - 1
+    ledger.rows = [verdict(str(i), ts) for i in range(10)]
+    from unittest.mock import Mock
+    saves = Mock(wraps=b._save_state)
+    monkeypatch.setattr(b, "_save_state", saves)
+    assert not b._poll_gcl_verdicts()
+    assert b.get_stats()["verdict_catchup_error"] == "page_limit"
+    assert saves.call_count == 2
+    assert b._verdict_cursor["offset"] == 3
+    assert b.get_verdict_receipt("2")["verdict"] == "FAILS"
+    assert b.get_verdict_receipt("3") is None
+
+
+def test_a_receipt_is_not_readable_until_its_withdrawal_is_durable(start, ledger, monkeypatch):
+    b = start()
+    ts = now_ms() - 60000
+    b._verdict_watermark = ts - 1
+    ledger.rows = [verdict("one", ts)]
+    # The effect is applied in memory; the snapshot that would make it durable
+    # fails, so the cursor must stay replayable and no receipt may appear.
+    monkeypatch.setattr(b, "_save_state", lambda **kwargs: False)
+    assert not b._poll_gcl_verdicts()
+    assert b.get_stats()["verdict_catchup_error"] == "checkpoint_failed"
+    assert b._fn_count == 1
+    assert b.get_verdict_receipt("one") is None
+    assert b._verdict_cursor is None and b._verdict_watermark == ts - 1
+
+
+def test_strict_eof_is_on_disk_before_authority_opens(start, ledger, monkeypatch):
+    """The EOF is the only evidence `poll` accepts to open suppression authority.
+
+    Inside the coalescing window it must still be a strict write: a deferred
+    EOF would report complete coverage that no snapshot contains.
+    """
+    monkeypatch.setenv("CASCADE_VERDICT_PAGE_SIZE", "1")
+    monkeypatch.setenv("CASCADE_STATE_SAVE_MIN_INTERVAL_SECONDS", "3600")
+    b = start()
+    ts = now_ms() - 60000
+    b._verdict_watermark = ts - 1
+    ledger.rows = [verdict("one", ts), verdict("two", ts)]
+    assert b._poll_gcl_verdicts()
+    saved = json.loads(open(b._state_file).read())
+    assert saved["verdict_cursor"] is None
+    assert saved["verdict_watermark"] == ts
+    assert b.get_stats()["verdict_catchup_complete"] is True
+
+
+def test_checkpoint_returns_no_floor_when_its_snapshot_is_still_owed(start, ledger, monkeypatch):
+    """A floor may only retire receipts when a snapshot contains it."""
+    from cascade_compression import verdict_catchup
+    b = start()
+    ts = now_ms() - 60000
+    b._verdict_watermark = ts - 1
+    monkeypatch.setattr(b, "_state_save_pending", lambda: True)
+    assert verdict_catchup._checkpoint(
+        b, None, ts, verdict_catchup._scope(b), {}) is None
+    monkeypatch.setattr(b, "_state_save_pending", lambda: False)
+    assert verdict_catchup._checkpoint(
+        b, None, ts, verdict_catchup._scope(b), {}) == ts

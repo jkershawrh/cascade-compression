@@ -247,6 +247,24 @@ def _next_offset(page, cursor):
 
 
 def _checkpoint(bridge, cursor, watermark, scope, seen):
+    """Publish the cursor; return the floor a snapshot now contains, or None.
+
+    Always strict, and called once per poll rather than once per page. A
+    catch-up that is behind walks its whole page budget every cycle, and a
+    snapshot per page was the largest writer on cascade-k8s (py-spy
+    2026-12-09, image 9444ce9: 65.5 % of samples inside ``_save_state``, the
+    dominant stack ``_poll_gcl_verdicts -> poll -> _consume_page ->
+    _checkpoint``; one snapshot is 59,131,766 bytes of JSON, ~14.5 MB
+    gzipped, ~2 s of GIL).
+
+    This may not ride the coalescing window, for two reasons about what the
+    cursor *means* rather than what it costs:
+
+    * advancing it past pages whose effects are not on disk would let a
+      restart skip them, and those effects are only recoverable by replay;
+    * the EOF it records is the only evidence ``poll`` accepts to open
+      suppression authority.
+    """
     # Caller holds lifecycle lock, same ordering as all other snapshot writers.
     # Never roll back demotions; retry a failed page from the last durable cursor.
     with bridge._verdict_lock:
@@ -254,6 +272,11 @@ def _checkpoint(bridge, cursor, watermark, scope, seen):
                bridge._verdict_scope, bridge._verdict_seen_ids)
         bridge._verdict_cursor, bridge._verdict_watermark = cursor, watermark
         bridge._verdict_scope, bridge._verdict_seen_ids = scope, seen
+    # Verdict state is not part of the archive fingerprint, so a settle write
+    # would be judged redundant without this and skipped: the cursor would be
+    # in memory, absent from disk, and a restart would resume from a position
+    # this process had already advanced past.
+    bridge._mark_state_dirty()
     try:
         if bridge._save_state() is not True:
             raise Incomplete("checkpoint_failed")
@@ -262,14 +285,32 @@ def _checkpoint(bridge, cursor, watermark, scope, seen):
             (bridge._verdict_cursor, bridge._verdict_watermark,
              bridge._verdict_scope, bridge._verdict_seen_ids) = old
         raise
+    # A floor may only retire receipts when a snapshot actually contains it.
+    # An archive mutation that landed after the write leaves this pending, and
+    # the next poll's prune then does the retiring instead.
+    return None if bridge._state_save_pending() else watermark
 
 
-def _consume_page(bridge, page, cursor, scope, db):
-    # Pre-upgrade IDs were stamped before their effects. Only trust IDs saved
-    # by this consumer under its own ledger/domain/mode binding.
-    seen = dict(bridge._verdict_seen_ids) if bridge._verdict_scope else {}
+class _Restart(Incomplete):
+    """Cardinality moved under an offset walk: drop the offset, keep the floor."""
+
+    def __init__(self, from_ts):
+        super().__init__("window_changed")
+        self.from_ts = from_ts
+
+
+def _consume_page(bridge, page, cursor, scope, seen, db, pending):
+    """Apply one page; return ``(next_cursor, high_ts)``, None cursor at EOF.
+
+    Nothing is made durable here. The page's effects and receipts belong to
+    the poll, and ``_commit`` writes them in one ordered pair, so a poll costs
+    a fixed number of snapshots instead of two per page.
+
+    ``seen`` and ``pending`` are carried across pages by the caller. The
+    receipt store dedupes durably, but an ID repeated *within* one poll has not
+    reached it yet, so both halves have to outlive the page.
+    """
     high_ts = cursor["high_ts"]
-    pending = {}
     failed_ids = set()
     for row in page["entries"]:
         try:
@@ -283,51 +324,76 @@ def _consume_page(bridge, page, cursor, scope, db):
             failed_ids.add(key if isinstance(key, str) else None)
 
     if bridge._verdict_mode == "strict" and not bridge._state_file:
+        # The effects above are real; there is simply no snapshot that could
+        # make them durable. Refuse the acknowledgment rather than publish a
+        # receipt nothing backs (see ``_commit``).
         raise Incomplete("state_required")
     for key in failed_ids:
         pending.pop(key, None)
         seen.pop(key, None)
-    if pending:
-        # Make every withdrawal durable before publishing its externally
-        # readable receipt. Until SQLite commits, the cursor stays replayable.
-        if bridge._save_state() is not True:
-            raise Incomplete("checkpoint_failed")
-        verdict_receipts.append(db, pending)
-    try:
-        if failed_ids:
-            raise Incomplete("unprocessed_verdict")
-        offset = _next_offset(page, cursor)
-    except Incomplete:
-        _checkpoint(bridge, bridge._verdict_cursor, bridge._verdict_watermark, scope, seen)
-        raise
+    if failed_ids:
+        raise Incomplete("unprocessed_verdict")
+    offset = _next_offset(page, cursor)
     if cursor["total"] is not None and page["total_count"] != cursor["total"]:
         # Offset pages have no cross-request snapshot. Changed cardinality
         # invalidates the offset, never the original inclusive floor.
-        _checkpoint(bridge, None, cursor["from_ts"], scope, seen)
-        raise Incomplete("window_changed")
+        raise _Restart(cursor["from_ts"])
     if offset is None:
-        _checkpoint(bridge, None, high_ts, scope, seen)
-        _prune(db, bridge)
-        return None
-    continuation = dict(cursor, offset=offset, total=page["total_count"],
-                        high_ts=high_ts)
-    _checkpoint(bridge, continuation, cursor["from_ts"], scope, seen)
-    _prune(db, bridge)
-    return continuation
+        return None, high_ts
+    return (dict(cursor, offset=offset, total=page["total_count"],
+                 high_ts=high_ts), high_ts)
 
 
-def _prune(db, bridge):
-    """Retire receipts behind the durable floor; never a reason to withhold."""
-    if db is None:
+def _commit(bridge, cursor, watermark, scope, seen, db, pending):
+    """Make one poll's effects and receipts durable, then advance the cursor.
+
+    Ordering is the safety property, not an implementation detail. A receipt
+    is the externally readable record that an entry's effect was applied, so
+    the snapshot containing that effect must land while the durable cursor
+    still points at the pages that produced it. A crash between the two writes
+    therefore replays those pages, and the replay re-derives the same receipt:
+    ``_apply`` accepts the identical receipt as an idempotent duplicate instead
+    of a conflict. Publishing first and saving after would leave a readable
+    receipt whose withdrawal a crash -- or a ledger window ageing out before
+    the replay -- could still take back.
+
+    Two writes per poll in the worst case, one per poll when a page published
+    no receipt (a foreign-domain or legacy page).
+    """
+    if pending:
+        if not bridge._state_file:
+            # Nothing can be made durable, so nothing may be published: a
+            # receipt is a claim that its withdrawal is on disk.
+            raise Incomplete("state_required")
+        if bridge._save_state() is not True:
+            raise Incomplete("checkpoint_failed")
+        verdict_receipts.append(db, pending)
+        pending.clear()
+    # Always published, even when neither the cursor nor the watermark moved:
+    # ``seen`` is the only dedupe record in legacy mode, so an aborted poll
+    # still has to record the IDs whose effects it just made durable.
+    _prune(db, _checkpoint(bridge, cursor, watermark, scope, seen))
+
+
+def _prune(db, floor):
+    """Retire receipts behind a floor a snapshot actually contains.
+
+    A receipt is the only surviving record that an entry's effect was applied,
+    so it may only be retired behind a watermark that is on disk. Pruning to a
+    coalesced (not yet written) watermark would delete receipts that a replay
+    from the older durable cursor still needs to reproduce. ``_checkpoint``
+    returns None in exactly that case, and the next page, EOF or poll prunes.
+    """
+    if db is None or floor is None:
         return
     try:
-        removed = verdict_receipts.prune(db, bridge._verdict_watermark)
+        removed = verdict_receipts.prune(db, floor)
     except Exception:
         log.debug("Verdict receipt retention skipped", exc_info=True)
         return
     if removed:
         log.debug("Pruned %d verdict receipt(s) behind watermark %s",
-                  removed, bridge._verdict_watermark)
+                  removed, floor)
 
 
 def poll(bridge):
@@ -353,6 +419,10 @@ def poll(bridge):
         tls = ssl.create_default_context(cafile=os.getenv("SSL_CERT_FILE") or None)
         with httpx.Client(timeout=15, event_hooks=hooks, trust_env=False, verify=tls) as client, \
                 verdict_receipts.open_store(bridge, scope, write=True) as db:
+            # Pre-upgrade IDs were stamped before their effects. Only trust IDs
+            # saved by this consumer under its own ledger/domain/mode binding.
+            seen = dict(bridge._verdict_seen_ids) if bridge._verdict_scope else {}
+            pending = {}
             for _ in range(_limit("CASCADE_VERDICT_MAX_PAGES", MAX_PAGES)):
                 if bridge._closed:
                     raise Incomplete("closed")
@@ -361,8 +431,28 @@ def poll(bridge):
                     if bridge._closed:
                         raise Incomplete("closed")
                     checked_through = cursor["to_ts"]
-                    cursor = _consume_page(bridge, page, cursor, scope, db)
+                    try:
+                        cursor, high_ts = _consume_page(
+                            bridge, page, cursor, scope, seen, db, pending)
+                    except _Restart as restart:
+                        # Changed cardinality invalidates the offset, never the
+                        # original inclusive floor. The rows already applied in
+                        # this poll still have to land.
+                        _commit(bridge, None, restart.from_ts,
+                                scope, seen, db, pending)
+                        raise
+                    except Exception:
+                        # A refused or malformed page has rows whose effects
+                        # were applied. Commit them under the last *committed*
+                        # cursor -- not this poll's working one, which may be
+                        # offset 0 and is rejected on reload -- so the page
+                        # stays replayable, then surface the refusal.
+                        _commit(bridge, bridge._verdict_cursor,
+                                bridge._verdict_watermark, scope, seen, db, pending)
+                        raise
                     if cursor is None:
+                        # The only evidence that opens suppression authority.
+                        _commit(bridge, None, high_ts, scope, seen, db, pending)
                         if not strict:
                             raise Incomplete("legacy_negative_only")
                         if not 0 <= int(time.time() * 1000) - checked_through <= MAX_AGE_MS:
@@ -370,6 +460,10 @@ def poll(bridge):
                         bridge._verdict_checked_through = checked_through
                         bridge._verdict_catchup_complete = True
                         return True
+            # Page budget spent. One commit for the whole walk, which is what
+            # keeps a permanently-behind catch-up from paying a snapshot per
+            # page every cycle.
+            _commit(bridge, cursor, cursor["from_ts"], scope, seen, db, pending)
         bridge._verdict_catchup_error = "page_limit"
     except Exception as exc:
         # Never export transport exception text (it can contain tokens/URLs).
