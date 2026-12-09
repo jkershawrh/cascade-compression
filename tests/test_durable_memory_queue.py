@@ -189,8 +189,14 @@ class TestRestartReplay:
                                 lambda: True)
             assert bridge._enqueue_llm_signals([make_signal()])
             bridge._dispatch_llm_batches()
-            # The no-op worker never decrements the thread gauge (it died);
-            # the snapshot below was already written synchronously at dispatch.
+            # The no-op worker never decrements the thread gauge (it died).
+            # Admission and dispatch snapshot writes coalesce inside
+            # CASCADE_STATE_SAVE_MIN_INTERVAL_SECONDS (one write is 45 MB of
+            # JSON in production), so the phase reaches the file on the
+            # trailing clock or on the next forced write. Force one here to
+            # pin what the checkpoint actually records.
+            assert bridge._state_save_pending()
+            assert bridge._save_state()
             snapshot = json.load(open(durable_env["state"]))
             phases = [e["phase"] for e in snapshot["classifier_work"]["outstanding"]]
             assert phases == ["inflight"]
@@ -233,10 +239,18 @@ class TestRestartReplay:
                 [make_signal(content={"message": "snapshotted"})])
             with patch("cascade_compression.lifecycle.os.replace",
                        side_effect=OSError("synthetic storage failure")):
-                # The durable flush succeeded before the snapshot failed, so
-                # the spool holds work the snapshot never accounted.
+                # The durable flush succeeded before the snapshot would have
+                # run, so the spool holds work the snapshot never accounted.
+                # Inside the coalescing window that admission is durable on
+                # the spool and its snapshot rides the trailing clock; it is
+                # not rejected, because the spool -- not the snapshot -- is
+                # what replays it.
                 assert bridge._enqueue_llm_signals(
-                    [make_signal(content={"message": "spooled-only"})]) is False
+                    [make_signal(content={"message": "spooled-only"})]) is True
+                # A write that is actually attempted still fails loudly: the
+                # window must never hide a broken snapshot from the fence.
+                assert bridge._save_state() is False
+                assert bridge._save_failures == 1
             assert bridge._durable_queue.stats()["pending_entries"] == 2
         finally:
             bridge.close()

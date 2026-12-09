@@ -215,6 +215,10 @@ def test_inflight_snapshot_restart_receipt_tracks_actual_dispatched_id(bridge, m
     bridge._dispatch_llm_batches()
     try:
         assert started.wait(5)
+        # Admission and dispatch coalesce their snapshots inside the state-save
+        # window (one write is 45 MB of JSON in production). Force one so the
+        # copy below is the checkpoint this test is about.
+        assert bridge._save_state()
         snapshot = tmp_path/'interrupted-copy.json'
         with open(bridge._state_file,'rb') as stream:
             snapshot.write_bytes(stream.read())

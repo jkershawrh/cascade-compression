@@ -134,10 +134,21 @@ class TestSnapshotSettling:
             return real(path, state, compression=compression)
 
         monkeypatch.setattr(bridge_module, "atomic_snapshot", snapshot_with_concurrent_change)
+        # Coalescing is a separate layer with its own tests; keep its window
+        # short here so the trailing write is observable and the settlement
+        # contract stays what this test pins.
+        bridge._state_save_min_interval = 0.05
 
         bridge._mark_state_dirty()
         assert bridge._save_state(settle=True) is True
         assert bridge._save_state(settle=True) is True
+        # The change made during the first write is not lost, and it does not
+        # have to wait for another request: the deferred call armed the clock.
+        deadline = time.monotonic() + 5
+        while (bridge._saved_gen < bridge._state_gen
+               and time.monotonic() < deadline):
+            time.sleep(0.01)
+        assert bridge._saved_gen == bridge._state_gen
         assert len(writes) == 2
 
     def test_unchanged_state_does_not_write_again(self, bridge, monkeypatch):

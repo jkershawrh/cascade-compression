@@ -556,6 +556,22 @@ class CascadeBridge(LifecycleControls):
         # ``_state_gen``; without this, a settlement check would call a changed
         # archive "already saved".
         self._saved_archive_fingerprint = None
+        # Coalescing window for admission-path snapshots. On the measured
+        # production state one snapshot is 45.4 MB of JSON / 12.2 MB gzipped,
+        # and process() paid that per admitted signal: the spool-draining
+        # instance rewrote the file 10 times in 20 s. That serialization is
+        # what starved /health. Admissions inside the window mark state dirty
+        # and let a trailing clock write it; forced callers (fault handling,
+        # fencing, shutdown, consolidation, federation) still write on the
+        # spot. See ``_save_state`` for what the window costs on a crash.
+        self._state_save_min_interval = max(
+            0.0,
+            float(os.getenv("CASCADE_STATE_SAVE_MIN_INTERVAL_SECONDS", "20")),
+        )
+        self._last_state_save = None
+        self._state_save_timer_lock = threading.Lock()
+        self._state_save_timer = None
+        self._state_saves_deferred = 0
         self._state_compression = os.getenv(
             "CASCADE_STATE_COMPRESSION", "none").strip().lower()
         if self._state_compression not in {"none", "gzip"}:
@@ -3099,6 +3115,15 @@ class CascadeBridge(LifecycleControls):
         already durable and no second serialization is needed. Callers whose
         control flow depends on *attempting* a write (fault handling, fencing,
         recovery) keep the default strict behaviour.
+
+        A ``settle`` caller inside ``CASCADE_STATE_SAVE_MIN_INTERVAL_SECONDS``
+        of the last completed write is coalesced into a trailing write instead.
+        It returns True because the bytes *will* be written, not because they
+        are on disk yet. A crash inside the window replays the durable spool:
+        work can be redone (duplicate classification), never lost. Measured
+        2026-12-09: one snapshot is 45.4 MB of JSON / 12.2 MB gzipped, worth
+        ~0.5 s of JSON and ~2.3 s of gzip, and the spool-draining instance
+        wrote it 10 times in 20 s while /health starved behind it.
         """
         if not self._state_file:
             return True
@@ -3108,11 +3133,96 @@ class CascadeBridge(LifecycleControls):
             target = self._state_gen
             if settle and target and self._saved_gen >= target:
                 return True
+            if settle and self._defer_state_save():
+                return True
             saved = self._save_state_locked()
             if saved:
+                self._last_state_save = time.monotonic()
                 self._saved_gen = max(self._saved_gen, target)
                 self._saved_archive_fingerprint = self._archive_fingerprint()
             return saved
+
+    def _defer_state_save(self) -> bool:
+        """True when this write can ride the trailing clock instead.
+
+        A snapshot that is already known to be failing never qualifies: the
+        coalescing window exists to skip *redundant* serialization of a working
+        snapshot, not to delay the discovery of a broken one. After a failed
+        attempt ``_save_failures`` is non-zero and ``_save_state_locked`` does
+        not restart the window, so the strict contract resumes immediately and
+        the five-failure fence lands at once instead of up to 100 s later.
+        """
+        interval = self._state_save_min_interval
+        if interval <= 0:
+            return False
+        if not self._state_healthy or getattr(self, "_save_failures", 0):
+            return False
+        if self._last_state_save is None:
+            # No completed write to coalesce into. ``monotonic()`` is not
+            # guaranteed to start near zero (it is 0.3 s on macOS), so a
+            # zero sentinel would defer the first admission for a whole
+            # window on such a host.
+            return False
+        elapsed = time.monotonic() - self._last_state_save
+        if elapsed >= interval:
+            return False
+        self._state_saves_deferred += 1
+        self._schedule_state_save(interval - elapsed)
+        return True
+
+    def _schedule_state_save(self, delay: float) -> None:
+        """Arm the trailing write for coalesced admissions."""
+        if self._closed:
+            return
+        with self._state_save_timer_lock:
+            if self._state_save_timer is not None:
+                return
+            try:
+                timer = threading.Timer(max(0.01, delay), self._state_save_tick)
+                timer.daemon = True
+            except RuntimeError as exc:
+                log.warning("Coalesced state save unavailable: %s", exc)
+                return
+            self._state_save_timer = timer
+        try:
+            timer.start()
+        except RuntimeError as exc:
+            with self._state_save_timer_lock:
+                self._state_save_timer = None
+            log.warning("Coalesced state save unavailable: %s", exc)
+
+    def _state_save_pending(self) -> bool:
+        """True when in-memory state has no completed snapshot behind it."""
+        return (self._saved_gen < self._state_gen
+                or self._saved_archive_fingerprint != self._archive_fingerprint())
+
+    def _state_save_tick(self) -> None:
+        """Write the snapshot that an admission-path save coalesced.
+
+        A failure here is a real one: the caller that deferred its write was
+        told the bytes would land, so reporting it only as a log line would
+        hide a snapshot that is not being written at all once ingress stops.
+        The clock re-arms itself and keeps retrying; ``_save_state_locked``
+        owns the escalation (``_save_failures``, then the five-failure fence
+        that marks the snapshot unhealthy).
+        """
+        with self._state_save_timer_lock:
+            self._state_save_timer = None
+        if self._closed:
+            return
+        failed = False
+        try:
+            if self._state_save_pending():
+                failed = not self._save_state()
+        except Exception as exc:
+            failed = True
+            log.warning("Coalesced state save failed: %s", exc)
+        if failed:
+            log.warning(
+                "Coalesced state save did not land; retrying in %ss",
+                self._state_save_min_interval,
+            )
+            self._schedule_state_save(self._state_save_min_interval)
 
     def _save_state_locked(self):
         try:
@@ -3444,6 +3554,7 @@ class CascadeBridge(LifecycleControls):
             (self._ledger_receipt_lock, "_ledger_receipt_retry_timer"),
             (self._ledger_memory_lock, "_ledger_memory_retry_timer"),
             (self._flush_timer_lock, "_flush_timer"),
+            (self._state_save_timer_lock, "_state_save_timer"),
             (self._completion_timer_lock, "_completion_timer"),
         ):
             with lock:
@@ -3519,6 +3630,9 @@ class CascadeBridge(LifecycleControls):
             stats['verdict_window_total'] = cursor.get('total') if isinstance(cursor, dict) else None
         stats['verdict_mode'] = self._verdict_mode
         stats['state_snapshot_healthy'] = self._state_healthy
+        stats['state_snapshot_pending'] = self._state_save_pending()
+        stats['state_saves_deferred'] = self._state_saves_deferred
+        stats['state_save_min_interval_seconds'] = self._state_save_min_interval
         stats['learning_fence_reason'] = self._learning_fence_reason
         if self._value_rule_agent is not None:
             stats['value_rule_revision'] = self._value_rule_agent.revision
