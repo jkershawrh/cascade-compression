@@ -425,7 +425,17 @@ class CascadeBridge(LifecycleControls):
         self._llm_accounting_succeeded = 0
         self._llm_accounting_failed = 0
         self._llm_accounting_dropped = 0
-        # These five counters are checkpointed with the classifier work, so a
+        # Drops that happened *after* dispatch. ``dropped`` alone cannot price
+        # the in-flight gauge, because entries discarded from the queue
+        # (expiry, buffer limits) were never dispatched while members
+        # discarded at completion (evicted target, unavailable destination)
+        # were. Counting both in ``dropped`` left every dispatched drop
+        # counted twice -- once as dropped and once as still in flight -- so
+        # the ledger reported phantom work as ``unattributed``. Measured on
+        # cascade-k8s 2026-12-09: ``llm_dropped_target_evicted`` 6 and every
+        # restore that discarded an unapplied member added to it.
+        self._llm_accounting_dropped_in_flight = 0
+        # These counters are checkpointed with the classifier work, so a
         # restart resumes them instead of starting from zero. Keep the origin
         # they actually count from separate from this process's start time:
         # reporting one under the other is how a lifetime total reads as a
@@ -1333,15 +1343,44 @@ class CascadeBridge(LifecycleControls):
             return work
 
     def _checkpoint_classification_memories(self):
-        """Checkpoint before queue admission/ack, outside the queue lock.
+        """Checkpoint before queue admission, sharing the coalescing window.
 
-        Opt-in only: batching avoids one full archive write per classified signal.
-        A failed checkpoint leaves durable work available for restart recovery.
+        The direction of the invariant is unchanged: no durable spool row is
+        published unless a snapshot containing the memories it references is
+        already on disk or has been attempted. What changed is settlement.
+        This used to serialize the whole archive on every admitted request,
+        and that was the real writer behind cascade-k8s's six snapshot writes
+        per 20 s (2026-12-09, image a848ebb): ``settle=True`` at the two call
+        sites around it could not help, because the one gate between ingest
+        and the spool paid the strict price. Each write is 17 MB gzipped /
+        45 MB of JSON, worth ~3 s of GIL, which is what starved ``/health``
+        past its probe deadline.
+
+        Unchanged for a caller who actually changed something: a request that
+        advanced the archive writes (or, inside the window, marks the trailing
+        clock) before its spool rows are published. A request that changed
+        nothing since the last completed snapshot now writes nothing at all,
+        because there is nothing for it to record.
+
+        Cost of the window, stated plainly: a crash can land a spool row up to
+        one window (``CASCADE_STATE_SAVE_MIN_INTERVAL_SECONDS``, 20 s) before
+        the snapshot that records its memory. The spool still replays that
+        classification work at least once, but its result can never be
+        applied: restore resolves the member as a dropped observation --
+        counted in ``dropped``, released from the in-flight gauge, never
+        reported as success. That is the trade a848ebb accepted for the
+        surrounding call sites; applying it here is what makes the window
+        cover admissions instead of sitting behind them.
         """
         if self._durable_queue is None or not self._state_file:
             return True
-        self._mark_state_dirty()
-        healthy = self._save_state()
+        if not self._state_save_pending():
+            # Nothing has changed since a completed snapshot, so the spool is
+            # already safe to publish against. A previous failed checkpoint
+            # cannot reach this branch: a failure leaves its generation
+            # unsaved, which is exactly what ``_state_save_pending`` reports.
+            return True
+        healthy = self._save_state(settle=True)
         self._durable_memory_checkpoint_healthy = bool(healthy)
         if not healthy:
             self._durable_memory_checkpoint_failures += 1
@@ -3226,7 +3265,16 @@ class CascadeBridge(LifecycleControls):
             if self._classifier_recovery_error:
                 return False
             target = self._state_gen
-            if settle and target and self._saved_gen >= target:
+            if (settle and target and self._saved_gen >= target
+                    and self._saved_archive_fingerprint
+                    == self._archive_fingerprint()):
+                # Both halves must agree. A generation that was already
+                # covered by a completed snapshot is not the only way a
+                # settle write can be redundant: an archive mutation that
+                # never advanced the generation (a form, an eviction, a
+                # queued audit event) is exactly what
+                # ``_state_save_pending`` reports, and returning True here
+                # without a write would report those bytes as landed.
                 return True
             if settle and self._defer_state_save():
                 return True
@@ -3584,10 +3632,14 @@ class CascadeBridge(LifecycleControls):
                         del self._completion_pending[work_id]
                         with self._llm_queue_lock:
                             self._classifier_inflight.pop(work_id, None)
-                        work = state.get("classifier_work")
-                        if isinstance(work, dict) and isinstance(work.get("accounting"), dict):
-                            work["accounting"]["dropped"] = (
-                                work["accounting"].get("dropped", 0) + len(unapplied))
+                            # ``_restore_classifier_work`` already copied this
+                            # snapshot's accounting block into the live
+                            # counters, so incrementing the state dict here
+                            # changed nothing and the discarded members stayed
+                            # counted as in flight for the life of the
+                            # process. Update the counters the ledger reads.
+                            self._llm_accounting_dropped += len(unapplied)
+                            self._llm_accounting_dropped_in_flight += len(unapplied)
             completion.resume(self)
             if state.get('classifier_work', {}).get('outstanding'):
                 self._mark_state_dirty()
@@ -3759,6 +3811,11 @@ class CascadeBridge(LifecycleControls):
                 self._llm_accounting_dispatched
                 - self._llm_accounting_succeeded
                 - self._llm_accounting_failed
+                # A dispatched member that was resolved as dropped is not in
+                # flight any more. Subtracting only queued drops (which never
+                # entered ``dispatched``) keeps the identity closing:
+                # ``queued + dispatched + dropped_queued == enqueued``.
+                - self._llm_accounting_dropped_in_flight
             )
             accounted = (
                 queued + in_flight + self._llm_accounting_succeeded
@@ -3772,7 +3829,8 @@ class CascadeBridge(LifecycleControls):
             # processed signal, cascade-aap 2026-11-23).
             current = {
                 name: getattr(self, '_llm_accounting_' + name)
-                for name in ('enqueued', 'dispatched', 'succeeded', 'failed', 'dropped')
+                for name in ('enqueued', 'dispatched', 'succeeded', 'failed',
+                             'dropped')
             }
             baseline = dict(self._llm_accounting_baseline or {})
             process = {
@@ -3782,7 +3840,8 @@ class CascadeBridge(LifecycleControls):
             inherited_open = max(
                 0,
                 baseline.get('dispatched', 0) - baseline.get('succeeded', 0)
-                - baseline.get('failed', 0),
+                - baseline.get('failed', 0)
+                - baseline.get('dropped_in_flight', 0),
             )
             inherited_pending = max(
                 0,

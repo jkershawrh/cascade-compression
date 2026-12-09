@@ -295,6 +295,9 @@ def shed_expired(bridge, work_id):
     with bridge._llm_queue_lock:
         bridge._classifier_inflight.pop(work_id, None)
         bridge._llm_accounting_dropped += unapplied
+        # These members were dispatched before their destination went away,
+        # so the in-flight gauge has to release them too.
+        bridge._llm_accounting_dropped_in_flight += unapplied
         bridge._llm_dropped_audit_unavailable += unapplied
         if bridge._durable_queue is not None:
             bridge._mark_durable_locked({"_work_id": work_id}, delete=True)
@@ -344,6 +347,8 @@ def apply(bridge, work_id):
                         bridge._pending_memory_ids.pop(sid, None)
             with bridge._llm_queue_lock:
                 bridge._llm_accounting_dropped += len(dead)
+                # Dispatched members: release them from the in-flight gauge.
+                bridge._llm_accounting_dropped_in_flight += len(dead)
                 bridge._llm_dropped_target_evicted += len(dead)
     original = {}
     prior_fence = bridge._learning_fence_reason

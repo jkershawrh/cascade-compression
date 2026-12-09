@@ -584,9 +584,17 @@ class TestMemoryCheckpoint:
 
     def test_checkpoint_failure_pauses_dispatch_and_fails_closed(
             self, durable_env, monkeypatch):
+        # Strict configuration: this pins the failure path, not the window.
+        # A checkpoint that owes a write inside the coalescing window rides
+        # the trailing clock instead of failing here.
+        monkeypatch.setenv("CASCADE_STATE_SAVE_MIN_INTERVAL_SECONDS", "0")
         bridge = CascadeBridge(llm_url="http://example.invalid")
         try:
             assert bridge._enqueue_llm_signals([make_signal()])
+            # A checkpoint only pays for bytes that are owed. Make this one
+            # owe a write, then break the snapshot underneath it: the failure
+            # must still be reported and pause dispatch.
+            bridge._mark_state_dirty()
             with patch("cascade_compression.lifecycle.os.replace",
                        side_effect=OSError("synthetic storage failure")):
                 healthy = bridge._checkpoint_classification_memories()

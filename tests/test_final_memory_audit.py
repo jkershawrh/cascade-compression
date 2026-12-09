@@ -68,7 +68,8 @@ def check_committed(state, entry, links):
         assert memory["classification"] == "real_incident"
         assert memory["evidence"]["classification_status"] == "classified"
     assert state["classifier_work"]["accounting"] == dict(
-        enqueued=3, dispatched=3, succeeded=3, failed=0, dropped=0)
+        enqueued=3, dispatched=3, succeeded=3, failed=0, dropped=0,
+        dropped_in_flight=0)
 
 
 def test_coalesced_completion_and_audit_survive_restart(files):
@@ -358,6 +359,12 @@ def test_failed_backend_never_emits_final_event(files):
 
 
 def test_spool_ahead_of_snapshot_preserves_extra_coalesced_members(files, monkeypatch):
+    # Strict configuration: no coalescing window, so the pre-admission
+    # checkpoint writes before the spool row can be published. This is the
+    # guarantee the window trades away for admissions (see the coalesced
+    # sibling below); pinning it here keeps that trade explicit instead of
+    # letting the window silently redefine "checkpointed".
+    monkeypatch.setenv("CASCADE_STATE_SAVE_MIN_INTERVAL_SECONDS", "0")
     b = CascadeBridge(llm_url="http://fixture.invalid")
     try:
         entry, links = admitted(b)
@@ -379,6 +386,62 @@ def test_spool_ahead_of_snapshot_preserves_extra_coalesced_members(files, monkey
         events = updates(json.loads(files.read_text()))
         assert {e["details"]["signal_id"]: e["memory_id"] for e in events} == {
             sid: str(mid) for sid, mid in links.items()}
+    finally:
+        b.close()
+
+
+def test_coalesced_checkpoint_resolves_a_late_spool_member_as_dropped(
+        files, monkeypatch):
+    """The window's cost, priced and counted.
+
+    With coalescing armed, the pre-admission checkpoint can owe its write to
+    the trailing clock. A spool row published in that window may reference a
+    memory no snapshot contains, and a restart before the clock fires must
+    resolve that member as dropped work -- counted, never applied, never
+    reported as success -- while the ledger still closes. The alternative
+    (a strict snapshot per admitted request) is what starved /health.
+    """
+    monkeypatch.setenv("CASCADE_STATE_SAVE_MIN_INTERVAL_SECONDS", "20")
+    b = CascadeBridge(llm_url="http://fixture.invalid")
+    try:
+        entry, links = admitted(b)
+        signals = [Signal(signal_type="fixture", severity="medium",
+                          content={"message": "repeat"})]
+        memory = b.memory_archive.store(signals[0], classification="needs_attention")
+        sid = str(signals[0].signal_id)
+        b._pending_memory_ids[sid] = links[sid] = memory.memory_id
+        before = b._state_saves_deferred
+        assert b._checkpoint_classification_memories()
+        assert b._state_saves_deferred == before + 1, (
+            "the checkpoint did not ride the window")
+        # Owed, not durable: the trailing clock owns this write.
+        assert b._state_save_pending()
+        assert b._saved_gen <= b._state_gen
+        with monkeypatch.context() as m:
+            m.setattr(b, "_save_state", lambda **_kw: False)
+            assert not b._enqueue_llm_signals(signals)
+        # The spool is ahead of the snapshot: 4 members published, 3 recorded.
+        assert len(entry["_signal_ids"]) == 4
+    finally:
+        b.close()
+
+    b = CascadeBridge(llm_url="http://fixture.invalid")
+    try:
+        classify(b)
+        outcomes = b.get_stats()["llm_signal_outcomes_since_start"]
+        assert outcomes["dropped"] == 1
+        assert outcomes["failed"] == 0
+        # Released from the in-flight gauge, so the ledger closes instead of
+        # reporting the loss as phantom work.
+        assert outcomes["in_flight"] == 0
+        assert outcomes["unattributed"] == 0
+        assert outcomes["reconciled"] is True
+        # The lost observation is gone, not silently reclassified.
+        assert b.memory_archive.get(links[sid]) is None
+        events = updates(json.loads(files.read_text()))
+        assert sid not in {e["details"]["signal_id"] for e in events}
+        assert {e["details"]["signal_id"]: e["memory_id"] for e in events} == {
+            s: str(m) for s, m in links.items() if s != sid}
     finally:
         b.close()
 
@@ -617,6 +680,37 @@ def test_runtime_evicted_target_counts_the_loss_separately_from_buffer_drops(fil
         # This counter is per-process: it is not part of the restored ledger.
         state = json.loads(files.read_text())
         assert "llm_dropped_target_evicted" not in state["classifier_work"]["accounting"]
+    finally:
+        b.close()
+
+
+def test_a_discarded_member_leaves_the_in_flight_gauge(files):
+    """A dispatched-then-dropped member is a loss, not outstanding work.
+
+    ``in_flight`` was derived as ``dispatched - succeeded - failed``, so a
+    member resolved as dropped *after* dispatch stayed counted as in flight.
+    Every eviction at capacity, every shed result, and every restore that
+    discarded an unapplied member inflated ``unattributed`` by that many
+    signals: the ledger claimed work that no longer existed. Only queue drops
+    (expiry, buffer limits) legitimately leave ``dispatched`` untouched.
+    """
+    b = CascadeBridge(llm_url="http://fixture.invalid")
+    try:
+        entry, links = admitted(b)
+        evict_one(b, links)
+        b.classifier.classify = Mock(return_value=ClassificationResult(
+            label="real_incident", backend="fixture"))
+        b._dispatch_llm_batches()
+        assert b.wait_for_llm(2)
+        outcomes = b.get_stats()["llm_signal_outcomes_since_start"]
+        assert outcomes["dropped"] == 1
+        assert outcomes["in_flight"] == 0
+        assert outcomes["unattributed"] == 0
+        assert outcomes["reconciled"] is True
+        # The split is checkpointed, so a restart does not resurrect the
+        # dropped member as in-flight.
+        state = json.loads(files.read_text())
+        assert state["classifier_work"]["accounting"]["dropped_in_flight"] == 1
     finally:
         b.close()
 

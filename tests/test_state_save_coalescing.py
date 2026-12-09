@@ -20,6 +20,7 @@ window being disableable, and a failed write not starting the window.
 import time
 
 from cascade_compression.bridge import CascadeBridge
+from cascade_compression.cascade.protocol import Signal
 
 
 def bridge_env(monkeypatch, tmp_path, *, window="60"):
@@ -175,3 +176,93 @@ def test_the_trailing_clock_retries_a_failed_write(monkeypatch, tmp_path):
         assert bridge._saved_gen == bridge._state_gen
     finally:
         bridge.close()
+
+
+class TestAdmissionCheckpoint:
+    """The gate between ingest and the durable spool.
+
+    ``process()`` calls ``_checkpoint_classification_memories`` before
+    admitting work to the spool, so a spool row can never reference a memory
+    that no snapshot recorded. It used to pay the strict price on every
+    request -- the writer behind cascade-k8s's six 17 MB snapshots per 20 s
+    (image a848ebb, 2026-12-09), because the two ``settle=True`` call sites
+    around it could not coalesce a write that happened before them.
+    """
+
+    def test_a_request_that_changed_nothing_pays_no_snapshot(
+            self, monkeypatch, tmp_path):
+        bridge = bridge_env(monkeypatch, tmp_path)
+        try:
+            assert bridge._durable_queue is not None
+            calls = counting_writes(monkeypatch, bridge)
+            assert bridge._checkpoint_classification_memories() is True
+            assert len(calls) == 1, "the first snapshot still has to exist"
+
+            for _ in range(4):
+                assert bridge._checkpoint_classification_memories() is True
+            assert len(calls) == 1, (
+                f"{len(calls) - 1} snapshot(s) paid for requests that changed "
+                "nothing")
+            assert bridge._durable_memory_checkpoint_healthy is True
+        finally:
+            bridge.close()
+
+    def test_an_admission_inside_the_window_is_coalesced(
+            self, monkeypatch, tmp_path):
+        bridge = bridge_env(monkeypatch, tmp_path)
+        try:
+            calls = counting_writes(monkeypatch, bridge)
+            assert bridge._checkpoint_classification_memories() is True
+            assert len(calls) == 1
+
+            # What process() does after storing a survivor's memory.
+            bridge._mark_state_dirty()
+            assert bridge._checkpoint_classification_memories() is True
+            assert len(calls) == 1, "the admission checkpoint bypassed the window"
+            assert bridge._state_saves_deferred == 1
+            # Admission may proceed because the bytes are owed, not because
+            # they are durable: the trailing clock moves ``_saved_gen``.
+            assert bridge._saved_gen < bridge._state_gen
+            assert bridge._state_save_timer is not None
+        finally:
+            bridge.close()
+
+    def test_a_memory_stored_after_the_snapshot_is_still_checkpointed(
+            self, monkeypatch, tmp_path):
+        bridge = bridge_env(monkeypatch, tmp_path, window="0")
+        try:
+            calls = counting_writes(monkeypatch, bridge)
+            assert bridge._checkpoint_classification_memories() is True
+            assert len(calls) == 1
+
+            # ``store`` moves the archive without advancing the generation:
+            # the skip must key on the archive, not only on the counter.
+            bridge.memory_archive.store(Signal(
+                signal_type="fixture", severity="medium",
+                content={"message": "survivor"}))
+            assert bridge._state_save_pending()
+            assert bridge._checkpoint_classification_memories() is True
+            assert len(calls) == 2, "an unrecorded memory was admitted to the spool"
+        finally:
+            bridge.close()
+
+    def test_a_settle_write_never_reports_an_unwritten_archive_change(
+            self, monkeypatch, tmp_path):
+        bridge = bridge_env(monkeypatch, tmp_path, window="0.2")
+        try:
+            calls = counting_writes(monkeypatch, bridge)
+            assert bridge._save_state(settle=True) is True
+            assert len(calls) == 1
+
+            bridge.memory_archive.store(Signal(
+                signal_type="fixture", severity="medium",
+                content={"message": "archive-only change"}))
+            # The generation is already covered; only the fingerprint moved.
+            assert bridge._saved_gen >= bridge._state_gen
+            assert bridge._save_state(settle=True) is True
+            assert wait(lambda: len(calls) == 2), (
+                "an archive change was reported as settled without a write")
+            assert bridge._saved_gen == bridge._state_gen
+        finally:
+            bridge.close()
+

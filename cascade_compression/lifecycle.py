@@ -302,7 +302,8 @@ class LifecycleControls:
         with self._llm_queue_lock:
             return dict(
                 accounting={name: getattr(self, '_llm_accounting_' + name)
-                            for name in ('enqueued', 'dispatched', 'succeeded', 'failed', 'dropped')},
+                            for name in ('enqueued', 'dispatched', 'succeeded', 'failed', 'dropped',
+                                         'dropped_in_flight')},
                 accounting_started_at=self._llm_accounting_origin,
                 outstanding=[dict(work_id=e['_work_id'], signal_id=e.get('signal_id'),
                                   signal_type=e.get('signal_type'), phase=phase)
@@ -326,7 +327,8 @@ class LifecycleControls:
         if not work:
             return
         with self._llm_queue_lock:
-            for name in ('enqueued', 'dispatched', 'succeeded', 'failed', 'dropped'):
+            for name in ('enqueued', 'dispatched', 'succeeded', 'failed', 'dropped',
+                         'dropped_in_flight'):
                 value = work.get('accounting', {}).get(name, 0)
                 if type(value) is not int or value < 0:
                     raise ValueError('invalid classifier accounting snapshot')
@@ -376,7 +378,8 @@ class LifecycleControls:
             # reported without re-reading a lifetime total as new work.
             self._llm_accounting_baseline = {
                 name: getattr(self, '_llm_accounting_' + name)
-                for name in ('enqueued', 'dispatched', 'succeeded', 'failed', 'dropped')
+                for name in ('enqueued', 'dispatched', 'succeeded', 'failed', 'dropped',
+                             'dropped_in_flight')
             }
             self._llm_accounting_restored_at = datetime.now(timezone.utc).isoformat()
             self._llm_accounting_restored_resolutions = resolved_on_restore
