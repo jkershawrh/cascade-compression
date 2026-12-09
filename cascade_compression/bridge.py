@@ -658,7 +658,10 @@ class CascadeBridge(LifecycleControls):
         self._durable_persisted_ids: set = set()
         self._durable_staged_entries: list = []
         self._durable_recovered_ids: set = set()
-        self._durable_recovered_accounted: set = set()
+        # Work the restored snapshot already counted, mapped to the number of
+        # signals it covered (``None`` when only membership is known). Replay
+        # books the difference, never the whole row again.
+        self._durable_recovered_accounted: dict = {}
         self._accounting_restored_from_snapshot = False
         # Set when a snapshot written without a work spool is adopted by a
         # process that now has one; the retained completions resume from the
@@ -1360,17 +1363,6 @@ class CascadeBridge(LifecycleControls):
                 for signal_id in entry.get("_signal_ids") or [entry.get("signal_id", "")]:
                     self._pending_memory_ids.pop(str(signal_id), None)
 
-    def _classifier_work_snapshot(self):
-        with self._llm_queue_lock:
-            work = super()._classifier_work_snapshot()
-            entries = {e["_work_id"]: e for e in self._llm_buffer + self._llm_priority_buffer
-                       if "_work_id" in e}
-            entries.update(self._classifier_inflight)
-            for item in work["outstanding"]:
-                entry = entries[item["work_id"]]
-                item["signal_ids"] = list(entry.get("_signal_ids") or [entry["signal_id"]])
-            return work
-
     def _checkpoint_classification_memories(self):
         """Checkpoint before queue admission, sharing the coalescing window.
 
@@ -1480,8 +1472,18 @@ class CascadeBridge(LifecycleControls):
         """
         for entry in self._durable_staged_entries:
             signal_ids = entry.get("_signal_ids") or [entry.get("signal_id", "")]
-            if (not self._accounting_restored_from_snapshot
-                    or entry["_work_id"] not in self._durable_recovered_accounted):
+            if (self._accounting_restored_from_snapshot
+                    and entry["_work_id"] in self._durable_recovered_accounted):
+                covered = self._durable_recovered_accounted[entry["_work_id"]]
+                # ``None`` is a snapshot written before counts were kept: it
+                # established membership, so assume its admission was counted.
+                # Members folded in after the snapshot were never persisted,
+                # so replay is their first count -- only the excess is new.
+                if covered is not None and len(signal_ids) > covered:
+                    self._llm_accounting_enqueued += len(signal_ids) - covered
+            else:
+                # The snapshot never saw this row (spool ahead of a failed
+                # snapshot): replay is its first count.
                 self._llm_accounting_enqueued += len(signal_ids)
             with self._pending_memory_lock:
                 for signal_id, memory_id in (entry.get("_memory_ids") or {}).items():
@@ -3559,8 +3561,16 @@ class CascadeBridge(LifecycleControls):
             uncertain_completion = bool(state.get("classification_completion", {}).get("pending"))
             completion.restore(self, state)
             self._restore_classifier_work(state.get('classifier_work'))
-            uncertain_validation = any(entry.get('phase')=='inflight'
-                                       for entry in state.get('classifier_work',{}).get('outstanding',[]))
+            restored_work = state.get('classifier_work') or {}
+            uncertain_validation = (
+                any(entry.get('phase') == 'inflight'
+                    for entry in restored_work.get('outstanding', []))
+                # Spool-owned inflight rows are not in ``outstanding``; they
+                # carry only a count, so the phase is recorded separately. A
+                # restore that missed them would trust qualification evidence
+                # produced by work that is about to be replayed.
+                or bool(restored_work.get('spooled_inflight'))
+            )
             evidence = state if state.get("serializer_revision") == SERIALIZER_REVISION else {}
             if not evidence:
                 log.warning("Classifier input revision changed; learned rules require fresh qualification")

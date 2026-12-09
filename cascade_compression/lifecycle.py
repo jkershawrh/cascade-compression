@@ -2,10 +2,13 @@
 import gzip
 import hashlib
 import json
+import logging
 import os
 import tempfile
 from pathlib import Path
 from datetime import datetime, timezone
+
+log = logging.getLogger(__name__)
 
 REVISION = 'cascade-lifecycle-evidence-v5'
 
@@ -315,17 +318,54 @@ class LifecycleControls:
                     metrics.human_approved_by = metrics.human_approved_at = None
 
     def _classifier_work_snapshot(self):
+        """Record open work by identity, not as a second copy of the spool.
+
+        Every row the durable spool already owns is replayed from that spool on
+        restart, so the snapshot only has to remember two things about it: its
+        admission was already counted, and how many signals it carried when it
+        was counted. Carrying the rows themselves made every write re-serialize
+        a working set that had barely moved -- 87k rows, 26 MB, 99.9% identical
+        between writes 34 s apart (2026-12-09, cascade-k8s).
+
+        Work the spool does not own -- an admission whose spool write has not
+        committed, or every row when no spool is configured -- is still carried
+        whole. A restart has no other record of it, and it must close as an
+        explicit terminal receipt rather than vanish.
+        """
         with self._llm_queue_lock:
+            spooled_ids = getattr(self, '_durable_persisted_ids', ())
+            outstanding = []
+            spooled = {}
+            spooled_inflight = []
+            for phase, entries in (
+                ('queued', self._llm_buffer + self._llm_priority_buffer),
+                ('inflight', list(self._classifier_inflight.values())),
+            ):
+                for entry in entries:
+                    identifier = entry.get('_work_id')
+                    if not identifier:
+                        continue
+                    signal_ids = list(
+                        entry.get('_signal_ids') or [entry.get('signal_id')])
+                    if identifier in spooled_ids:
+                        # The spool owns replay; the count is how much of this
+                        # row's admission the persisted ``enqueued`` covers.
+                        spooled[identifier] = len(signal_ids)
+                        if phase == 'inflight':
+                            spooled_inflight.append(identifier)
+                        continue
+                    outstanding.append(dict(
+                        work_id=identifier, signal_id=entry.get('signal_id'),
+                        signal_type=entry.get('signal_type'), phase=phase,
+                        signal_ids=signal_ids))
             return dict(
                 accounting={name: getattr(self, '_llm_accounting_' + name)
                             for name in ('enqueued', 'dispatched', 'succeeded', 'failed', 'dropped',
                                          'dropped_in_flight')},
                 accounting_started_at=self._llm_accounting_origin,
-                outstanding=[dict(work_id=e['_work_id'], signal_id=e.get('signal_id'),
-                                  signal_type=e.get('signal_type'), phase=phase)
-                             for phase, entries in [('queued', self._llm_buffer + self._llm_priority_buffer),
-                                                    ('inflight', list(self._classifier_inflight.values()))]
-                             for e in entries if '_work_id' in e],
+                outstanding=outstanding,
+                spooled=spooled,
+                spooled_inflight=spooled_inflight,
                 terminal_receipts=list(self._classifier_terminal_receipts),
                 terminal_receipts_evicted=self._classifier_terminal_evicted)
 
@@ -339,6 +379,14 @@ class LifecycleControls:
         replayed at-least-once, so it must not also be terminal. Its prior
         dispatch (if it was in flight) is un-counted so per-signal accounting
         stays reconciled once it is dispatched again.
+
+        Spool-owned work arrives as ``work_id -> signal count`` rather than as
+        rows. The count is the part of that admission the persisted
+        ``enqueued`` already covers; replay books only the members folded in
+        after the snapshot. A row the spool no longer holds, or one shorter
+        than its recorded count, is admitted work that can never be replayed:
+        it closes as ``dropped`` -- the same booking TTL expiry uses -- so the
+        loss is counted instead of disappearing with the row.
         """
         if not work:
             return
@@ -365,11 +413,56 @@ class LifecycleControls:
             self._classifier_terminal_receipts = list(work.get('terminal_receipts', []))
             self._classifier_terminal_evicted = work.get('terminal_receipts_evicted', 0)
             seen = {receipt['work_id'] for receipt in self._classifier_terminal_receipts}
+            spooled = work.get('spooled') or {}
+            inflight_ids = set(work.get('spooled_inflight') or ())
+            replayable = {}
+            if spooled:
+                replayable = {
+                    entry['_work_id']: len(
+                        entry.get('_signal_ids') or [entry.get('signal_id', '')])
+                    for entry in getattr(self, '_durable_staged_entries', ())
+                }
+            accounted = {}
+            for identifier, count in spooled.items():
+                if type(count) is not int or count < 1:
+                    raise ValueError('invalid spooled classifier work count')
+                # The snapshot's ``enqueued`` already covers ``count`` members
+                # of this row. Replay books only what the spool holds beyond
+                # that; carrying the count forward is what keeps a coalesced
+                # fold from being counted twice.
+                accounted[identifier] = count
+                present = replayable.get(identifier)
+                lost = count if present is None else max(0, count - present)
+                if lost:
+                    # Admitted work the spool can no longer hand back: TTL
+                    # expiry, or a delete whose receipt the snapshot predates.
+                    # It closes as dropped (the same booking expiry uses) so
+                    # the loss is counted instead of disappearing with the row.
+                    self._llm_accounting_dropped += lost
+                    if identifier in inflight_ids:
+                        self._llm_accounting_dropped_in_flight += lost
+                    resolved_on_restore += 1
+                    log.warning(
+                        "Classifier spool cannot replay %d admitted signal(s) "
+                        "of work %s; closed as dropped instead of vanishing",
+                        lost, identifier)
+                if identifier in inflight_ids and present is not None:
+                    # Dispatched before the snapshot; replay dispatches the
+                    # members the spool still holds again, so release those
+                    # from the inherited in-flight gauge. A vanished row is
+                    # released through ``dropped_in_flight`` above instead --
+                    # never both, which would empty the gauge twice.
+                    self._llm_accounting_dispatched = max(
+                        0, self._llm_accounting_dispatched - min(count, present))
+            self._durable_recovered_accounted = accounted
             for entry in work.get('outstanding', []):
                 identifier = entry['work_id']
                 if identifier in self._durable_recovered_ids:
-                    # The spool owns replay for this work item.
-                    self._durable_recovered_accounted.add(identifier)
+                    # Legacy snapshots carry spool-owned rows whole. The spool
+                    # owns replay; record that this row's signals were counted.
+                    signal_ids = entry.get('signal_ids')
+                    accounted[identifier] = (
+                        len(signal_ids) if isinstance(signal_ids, list) else None)
                     if entry.get('phase') == 'inflight':
                         self._llm_accounting_dispatched = max(
                             0, self._llm_accounting_dispatched - 1,

@@ -198,8 +198,13 @@ class TestRestartReplay:
             assert bridge._state_save_pending()
             assert bridge._save_state()
             snapshot = json.load(open(durable_env["state"]))
-            phases = [e["phase"] for e in snapshot["classifier_work"]["outstanding"]]
-            assert phases == ["inflight"]
+            work = snapshot["classifier_work"]
+            # The spool owns this row, so the snapshot keeps its identity and
+            # signal count, not a second copy of the row itself. The phase is
+            # recorded separately because ``outstanding`` no longer carries it.
+            assert work["outstanding"] == []
+            assert list(work["spooled"].values()) == [1]
+            assert work["spooled_inflight"] == list(work["spooled"])
             assert bridge._durable_queue.stats()["pending_entries"] == 1
         finally:
             bridge.close()
@@ -667,6 +672,124 @@ class TestWaitForLLM:
             bridge._run_llm([entry])
             assert bridge._durable_queue.stats()["pending_entries"] == 0
             assert bridge.wait_for_llm(1.0) is True
+        finally:
+            bridge.close()
+
+
+class TestSpoolIndexMirror:
+    """The snapshot names spool-owned work instead of re-serializing it.
+
+    Every spooled row is replayed from the spool after a restart, so carrying
+    the rows themselves made each write copy a working set that had barely
+    moved: 87,055 rows / 26 MB, 99.89% byte-identical between two snapshots
+    34 s apart (cascade-k8s, 2026-12-09). Identity plus the signal count keeps
+    per-signal accounting closed, because a coalesced row's admission is
+    counted per signal while the row itself is counted once.
+    """
+
+    def test_spooled_work_is_recorded_as_identity_and_count(self, durable_env):
+        bridge = CascadeBridge()
+        try:
+            assert bridge._enqueue_llm_signals([make_signal(), make_signal()])
+            work = json.load(open(durable_env["state"]))["classifier_work"]
+            assert work["outstanding"] == []
+            assert list(work["spooled"].values()) == [2]
+            assert work["spooled_inflight"] == []
+            # Two admissions, one row: the count is what keeps the ledger
+            # closing when the row is replayed rather than re-counted.
+            assert work["accounting"]["enqueued"] == 2
+            assert len(spool_rows(durable_env["queue"])) == 1
+        finally:
+            bridge.close()
+
+    def test_members_folded_after_the_snapshot_are_booked_once(
+            self, durable_env, monkeypatch):
+        """A fold the snapshot never saw is admitted work, not a duplicate.
+
+        Coalescing folds an occurrence into a queued row and bumps the row's
+        spool payload, but only the persisted ``enqueued`` is authoritative on
+        restore. Replaying the row must book the two extra members once -- not
+        the whole row again, and not nothing.
+        """
+        bridge = CascadeBridge()
+        try:
+            assert bridge._enqueue_llm_signals([make_signal()])
+            work = json.load(open(durable_env["state"]))["classifier_work"]
+            assert list(work["spooled"].values()) == [1]
+            monkeypatch.setattr(bridge, "_save_state", lambda **_: True)
+            assert bridge._enqueue_llm_signals([make_signal(), make_signal()])
+            assert len(bridge._llm_buffer) == 1
+            assert len(bridge._llm_buffer[0]["_signal_ids"]) == 3
+        finally:
+            bridge.close()
+
+        again = CascadeBridge()
+        try:
+            outcomes = again.get_stats()["llm_signal_outcomes_since_start"]
+            assert outcomes["enqueued"] == 3   # one persisted + two folded
+            assert outcomes["queued"] == 3
+            assert outcomes["unattributed"] == 0
+            assert outcomes["reconciled"] is True
+        finally:
+            again.close()
+
+    def test_unreplayable_spooled_rows_close_as_dropped(self, durable_env):
+        """A row the spool no longer holds is a counted loss, not a 503.
+
+        TTL expiry (or a delete whose receipt the snapshot predates) can make
+        the spool shorter than the snapshot that counted it. Restore admits it
+        once: the loss lands in ``dropped`` so the ledger still closes.
+        """
+        bridge = CascadeBridge()
+        try:
+            bridge._restore_classifier_work({
+                "accounting": {"enqueued": 4, "dispatched": 2, "succeeded": 0,
+                               "failed": 0, "dropped": 0, "dropped_in_flight": 0},
+                "outstanding": [],
+                "spooled": {"queued-gone": 2, "inflight-gone": 2},
+                "spooled_inflight": ["inflight-gone"],
+                "terminal_receipts": [],
+            })
+            outcomes = bridge.get_stats()["llm_signal_outcomes_since_start"]
+            assert outcomes["dropped"] == 4
+            # Only dispatched work prices the in-flight gauge; the queued row
+            # never entered ``dispatched``.
+            assert bridge._llm_accounting_dropped_in_flight == 2
+            assert outcomes["queued"] == 0
+            assert outcomes["in_flight"] == 0
+            assert outcomes["unattributed"] == 0
+            assert outcomes["reconciled"] is True
+        finally:
+            bridge.close()
+
+    def test_a_short_spool_row_drops_only_the_members_it_lost(
+            self, durable_env):
+        """Counts, not membership: four admitted, two still replayable."""
+        bridge = CascadeBridge()
+        try:
+            bridge._durable_staged_entries = [{
+                "_work_id": "folded", "_signal_ids": ["a", "b"],
+                "signal_id": "a", "severity": "medium",
+            }]
+            bridge._restore_classifier_work({
+                "accounting": {"enqueued": 4, "dispatched": 4, "succeeded": 0,
+                               "failed": 0, "dropped": 0, "dropped_in_flight": 0},
+                "outstanding": [],
+                "spooled": {"folded": 4},
+                "spooled_inflight": ["folded"],
+                "terminal_receipts": [],
+            })
+            bridge._complete_durable_restore()
+            outcomes = bridge.get_stats()["llm_signal_outcomes_since_start"]
+            # Two members were counted but never made durable: they close as
+            # dropped instead of being replayed as if they had been.
+            assert outcomes["dropped"] == 2
+            assert bridge._llm_accounting_dropped_in_flight == 2
+            assert outcomes["enqueued"] == 4
+            assert outcomes["queued"] == 2
+            assert outcomes["in_flight"] == 0
+            assert outcomes["unattributed"] == 0
+            assert outcomes["reconciled"] is True
         finally:
             bridge.close()
 

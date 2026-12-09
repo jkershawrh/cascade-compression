@@ -202,6 +202,18 @@ def restore(bridge, state):
     work = state.get("classifier_work")
     if work:
         work["outstanding"] = [e for e in work["outstanding"] if e["work_id"] not in owned]
+        # A retained completion is owned by the journal, not the spool: its row
+        # has just been dropped from the replay set. Leaving it in the spooled
+        # map would make the lifecycle restore look for a staged entry that no
+        # longer exists and book a live completion as dropped work.
+        spooled = work.get("spooled")
+        if spooled:
+            for work_id in owned:
+                spooled.pop(work_id, None)
+        work["spooled_inflight"] = [
+            work_id for work_id in work.get("spooled_inflight") or ()
+            if work_id not in owned
+        ]
         recovered = {e["_work_id"]: e for e in bridge._durable_staged_entries}
         for item in work["outstanding"]:
             entry = recovered.get(item["work_id"])
