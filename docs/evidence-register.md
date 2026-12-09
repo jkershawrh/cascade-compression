@@ -496,6 +496,64 @@ None of this changes the client-side conclusion — the request must be bounded 
 chunking alone converts a hard stall into a very slow crawl: at 500 rows per request and 20 requests
 per poll, the 9.6 M-row gap is about 960 polls, each committed with a state save.
 
+**Correction and result: the ledger side was fixed, and the first index shape was wrong.** The fix
+that was pursed was both a bounded request span in the client and a covering ledger index. The first
+index built, `idx_ledger_agent_source_ts` on `(agent_id, source_id, written_ts, chain_position)`
+(5,204 MB, 17 m 47 s), was never chosen by the planner: `EXPLAIN` still showed
+`Index Scan using idx_ledger_written_ts` for both the count and the page, because both statements
+reference `entry_type`, which that index did not cover. It was replaced by
+`idx_ledger_agent_source_ts_cover` on the same prefix with `INCLUDE (entry_type)` (6,406 MB,
+20 m 05 s), which the planner chose immediately as an `Index Only Scan`; the first index was then
+dropped.
+
+That alone was still not enough. Before a table vacuum the 6 h count took 4.47 s and reported
+945,752 heap fetches, because an index-only scan still consults the visibility map and the map was
+stale. Autovacuum last ran on `ledger_entries` at `2026-12-08 11:09:09Z`, and its insert scale
+factor is 0.2 on 68.1 M rows, so the newest ~85 h of inserts are not visible-mapped. A manual
+`VACUUM (VERBOSE, ANALYZE, INDEX_CLEANUP OFF, PARALLEL 2)` took 6 m 09 s and scanned 541,749 of
+7,229,617 pages (7.49%), removing nothing; after it the same 6 h count took 2.07 s with 23,241 heap
+fetches.
+
+Measured after the vacuum, against the database: 4 h 631,091 rows / 1.61 s, 8 h 1,275,023 / 3.19 s,
+12 h 1,788,779 / 5.31 s. A literal 33 h count was still cancelled at 10.02 s. Measured through the
+gateway from the `aap` pod, every window now answers: 4 h `200` / 2.19 s (629,854 rows), 8 h `200` /
+2.70 s (1,275,779), 12 h `200` / 3.34 s (1,789,491), 33 h `200` / 9.14 s (4,933,587). Before the
+vacuum the 8 h, 12 h and 33 h requests all returned `500` at 10.0 s. A page read in a 4 h window
+cost 1.01 s at offset 0, 0.79 s at 20,000 and 1.11 s at 50,000, against 2.95 s and 11.43 s at
+offset 0 and 500,000 before the work.
+
+The server-side fix is therefore real, but it does not by itself restore authority: at 19:37:27Z
+`aap` still held `verdict_watermark` `1796722490721` (`2026-12-08T09:34:50Z`) with
+`verdict_catchup_error` changed from `HTTPStatusError` to `page_limit` and `verdict_next_offset`
+moved 391,500 → 411,500, i.e. it now advances 10,000 rows per poll through a 33 h gap. `k8s` was
+still `HTTPStatusError` at 19:37:29Z on a 23 h gap.
+
+**The remaining limit is consumption rate, and it makes a real gap uncertifiable rather than slow.**
+`aap` was then seeded rather than left to crawl. It was scaled to 0; the shutdown save was written
+at `19:39:06Z` (7,226,150 B), and a seed pod running as the instance's own UID replaced the
+snapshot at 19:41 (7,226,077 B), moving `verdict_watermark` from `1796722490721`
+(`2026-12-08T09:34:50Z`) to `1796844381438` (`2026-12-09T19:26:21Z`) with `verdict_cursor` cleared.
+The pod returned at 1/1 and the first poll opened a window of 54,573 rows, `[19:26:21 → ~19:41]`.
+
+The seed did not converge, and the measurements show why. `verdict_next_offset` moved 10,000 →
+20,000 at `19:48:27Z` → 30,000 at `19:53:04Z` → 50,000 at `20:06:10Z`: exactly one page budget
+(20 pages × 500 rows) per `CASCADE_PROMOTION_INTERVAL_SECONDS` (300 s), because the poll was spawned
+from the promotion cycle. That is 33 rows/s consumed against 54,573 rows arriving in the 15 min
+window, about 60 rows/s. The budget that can ever be certified is `MAX_AGE_MS` (20 min) × 33 rows/s
+≈ 40,000 rows, about 11 min of arrival, and each cycle adds ~18,000 rows while removing 10,000. So
+the walk falls further behind every cycle, and the window's own `to_ts` is what `MAX_AGE_MS` is
+measured against.
+
+The prediction was checked against the instance. At `20:08:41Z` the walk reached the end of its
+window and reported `verdict_catchup_error` `stale_coverage`, `verdict_catchup_complete` false,
+`verdict_checked_through` 0, and the cursor cleared; the watermark did advance, from
+`1796844381438` (`19:26:21Z`) to `1796845334988` (`19:42:14.988Z`), which is the newest row actually
+observed. So the client advanced the floor correctly and still could not open authority: on this
+build, at this density, no gap wider than about 11 min can certify, because the walk is slower than
+the arrival and the freshness gate is measured against a window that keeps receding. Raising the
+page budget and giving catch-up its own clock is the response; its measured effect belongs in a
+later entry, and `k8s` was left unseeded until that build exists.
+
 ### Status (2026-12-09, latest): one build across the fleet, and the roll was booked per instance
 
 Two owner-pushed commits landed on `origin/main` while the branch was being verified: `07f4488`
