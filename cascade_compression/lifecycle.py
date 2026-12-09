@@ -13,6 +13,10 @@ log = logging.getLogger(__name__)
 REVISION = 'cascade-lifecycle-evidence-v5'
 
 
+class SnapshotRefused(RuntimeError):
+    """A snapshot was withheld because the journal and the spool disagreed."""
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
                                      allow_nan=False).encode()).hexdigest()
@@ -331,8 +335,28 @@ class LifecycleControls:
         committed, or every row when no spool is configured -- is still carried
         whole. A restart has no other record of it, and it must close as an
         explicit terminal receipt rather than vanish.
+
+        A *retiring* row is the exception that must not reach the disk in this
+        order. Capacity drops, TTL expiry and terminal worker failures retire
+        work through ``_discard_pending_memory_ids``, which stages the spool
+        delete and leaves the commit to the dispatch loop. The RAM queue has
+        already forgotten the entry, so ``spooled`` would omit an id whose row
+        the spool still holds; restore reads that row as work the snapshot
+        never saw and books it as a fresh admission -- both re-counting
+        ``enqueued`` and re-dispatching work already closed as ``dropped``.
+        Measured at the cascade-aap roll on 2026-12-09: 333 rows were unnamed
+        and restore counted them again.
+
+        Committing the staged deletes first makes the omission true, and it
+        must happen inside this lock hold: a delete staged between the commit
+        and this walk would be orphaned exactly the same way. The opposite
+        order -- a name whose row is already gone -- is booked as ``dropped``
+        by ``_restore_classifier_work``, the same booking TTL expiry uses, so
+        the journal stays explicit on both sides of the commit. A spool that
+        cannot commit withholds the snapshot instead of writing an orphan.
         """
         with self._llm_queue_lock:
+            self._commit_retiring_spool_rows()
             spooled_ids = getattr(self, '_durable_persisted_ids', ())
             outstanding = []
             spooled = {}

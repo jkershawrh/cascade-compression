@@ -38,7 +38,8 @@ from .durable_queue import (
     DURABLE_QUEUE_OVERFLOW_POLICY, DurableLedgerQueue, DurableQueue,
     sanitize_payload,
 )
-from .lifecycle import LifecycleControls, REVISION, atomic_snapshot, read_snapshot, valid_time
+from .lifecycle import (LifecycleControls, REVISION, SnapshotRefused,
+                        atomic_snapshot, read_snapshot, valid_time)
 
 log = logging.getLogger(__name__)
 
@@ -1437,6 +1438,25 @@ class CascadeBridge(LifecycleControls):
             self._durable_dirty.clear()
             return True
         return False
+
+    def _commit_retiring_spool_rows(self) -> None:
+        """Settle staged spool deletes before a snapshot stops naming them.
+
+        Called under ``_llm_queue_lock`` immediately before the journal walk,
+        so no retirement can be staged in between. Raises ``SnapshotRefused``
+        rather than let the journal claim a row is gone while the spool owns
+        it; a refusal leaves the previous snapshot in place, which still names
+        the row, and restore replays it.
+        """
+        if self._durable_queue is None:
+            return
+        if not any(entry is None for entry in self._durable_dirty.values()):
+            return
+        if self._flush_durable_locked():
+            return
+        log.error("Classification spool could not commit a staged delete; "
+                  "refusing the snapshot that would orphan its row")
+        raise SnapshotRefused("staged spool delete did not commit")
 
     def _expire_durable_locked(self):
         """Drop TTL-expired spool rows and their queued counterparts."""
@@ -3583,6 +3603,15 @@ class CascadeBridge(LifecycleControls):
                 archive_state["handoff_offset"] + len(archive_state["pending_events"])
                 if archive_state is not None else 0)
             return True
+        except SnapshotRefused:
+            # Not a serialization race, so it must not advance the fence
+            # counter: the spool owns a row this snapshot would stop naming.
+            # The previous snapshot still names it, and restore already books
+            # a named row the spool lacks as ``dropped``, so withholding the
+            # write keeps the accounting explicit instead of laundering the
+            # row into a fresh admission.
+            log.error("State snapshot withheld: work spool is not reconcilable")
+            return False
         except Exception as e:
             # A transient serialization race (e.g. a dict mutated during
             # iteration) must not wipe the entire learning state. Retry on

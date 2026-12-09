@@ -59,6 +59,22 @@ Found by a 2026-11-17 review of the deployed instances. None of these are in
   every `CASCADE_VERDICT_POLL_INTERVAL_SECONDS` (default 30) on its own thread
   instead of riding promotion. A larger backlog is cleared in one or two polls.
   Suite: 1,744 passed / 3 skipped.
+- Commit a retiring spool row before the snapshot stops naming it. Capacity
+  drops, TTL expiry and terminal worker failures retire work by staging the
+  spool delete and leaving the commit to the dispatch loop, while
+  `_classifier_work_snapshot` derives `spooled` from the RAM queues. A
+  snapshot written in that gap named neither the row the spool still held nor
+  a journal entry restore could replay it from, so restore read the row as
+  work the snapshot had never seen and booked it as a fresh admission:
+  `enqueued` counted it a second time and the signal was dispatched again
+  after already closing as dropped. Measured at the cascade-aap roll on
+  2026-12-09: 333 rows were unnamed and restore counted all 333 again.
+  Staged deletes now commit inside the same `_llm_queue_lock` hold that builds
+  `spooled`, and a spool that cannot commit withholds the snapshot instead of
+  writing an orphan. The opposite order stays booked the way it already was:
+  a name whose row is gone closes as `dropped`, the same booking TTL expiry
+  uses. Regression tests: `tests/test_spool_orphan_window.py`.
+  Suite: 1,748 passed / 3 skipped.
 
 ## 0.2.1rc1 - 2026-11-12
 
