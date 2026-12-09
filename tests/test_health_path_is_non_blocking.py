@@ -136,12 +136,31 @@ class TestLedgerCountIsCached:
         assert queue.count() == 1
         assert queue.count() == 1
 
-    def test_writes_invalidate_the_cached_count(self, tmp_path):
+    def test_writes_invalidate_the_cached_capacity(self, tmp_path):
         queue = DurableLedgerQueue(str(tmp_path / "ledger.sqlite3"), max_pending=10)
         assert queue.enqueue([{"id": 1}]) == 0
         assert queue.count() == 1
         assert queue.enqueue([{"id": 2}]) == 0
-        assert queue._count_cache is None
+        assert queue._capacity_cache is None
+        assert queue.count() == 2
+
+    def test_the_row_and_byte_bounds_answer_from_one_scan(self, tmp_path, monkeypatch):
+        """``admission_block`` is exact, so it must not need its own query."""
+        queue = DurableLedgerQueue(
+            str(tmp_path / "ledger.sqlite3"), max_pending=2, max_bytes=10_000)
+        assert queue.admission_block() is None
+        assert queue.enqueue([{"id": 1}]) == 0
+        assert queue.admission_block() is None
+        assert queue.enqueue([{"id": 2}]) == 0
+        # The write cleared the cache; the first probe after it is the one that
+        # pays for the scan, and every repeat inside the window is free.
+        assert queue.count() == 2
+
+        def refuse():
+            raise AssertionError("admission_block opened a connection in the window")
+
+        monkeypatch.setattr(queue, "_connect", refuse)
+        assert queue.admission_block() == "rows"
         assert queue.count() == 2
 
 

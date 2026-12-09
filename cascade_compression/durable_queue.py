@@ -95,6 +95,7 @@ class DurableLedgerQueue:
         self.path = str(Path(path).expanduser().resolve())
         self.max_pending = max_pending
         self.max_bytes = max_bytes
+        self._capacity_cache = None
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as connection:
             connection.execute("PRAGMA journal_mode=WAL")
@@ -205,7 +206,7 @@ class DurableLedgerQueue:
                     (rejected,),
                 )
             connection.commit()
-        self._count_cache = None
+        self._capacity_cache = None
         return admitted, len(encoded)
 
     def peek(self, limit: int) -> List[QueueItem]:
@@ -259,35 +260,55 @@ class DurableLedgerQueue:
                 values,
             )
             connection.commit()
-        self._count_cache = None
+        self._capacity_cache = None
         return cursor.rowcount
 
-    #: How long ``count()`` may answer from cache. This is a *reporting* count
-    #: (``/health`` renders it as ledger_memory_pending); the admission gate is
-    #: ``MemoryArchive.audit_admission_closed``, which reads the buffer bounds
-    #: directly, so a short window of staleness cannot admit past a bound.
+    #: How long ``capacity()`` may answer from cache. Every writer clears it,
+    #: so the window only ever covers values that were already about to change;
+    #: that is what lets ``admission_block()`` answer exactly instead of
+    #: approximately without opening a connection per ingest.
     COUNT_CACHE_SECONDS = 1.0
 
-    def count(self) -> int:
-        """Pending event count, cached briefly.
+    def capacity(self):
+        """``(rows, payload_bytes)`` occupied, cached briefly.
 
-        ``/health`` asks for this on every probe. Once uncached it opened a new
-        SQLite connection and ran ``SELECT COUNT(*)`` over the whole
-        ``ledger_events`` table each time, which on a 27.9 MB spool is a file
-        open plus a full scan taken while the drain may hold ``BEGIN
-        IMMEDIATE``. Writers invalidate the cache, so the only staleness is a
-        count that was already about to change.
+        One scan serves both admission bounds *and* the count ``/health``
+        renders. Once uncached, each caller opened a new SQLite connection and
+        ran ``SELECT COUNT(*)`` over the whole ``ledger_events`` table, which on
+        a 27.9 MB spool is a file open plus a full scan taken while the drain
+        may hold ``BEGIN IMMEDIATE``.
         """
-        cached = getattr(self, "_count_cache", None)
+        cached = getattr(self, "_capacity_cache", None)
         now = time.monotonic()
         if cached is not None and now - cached[0] < self.COUNT_CACHE_SECONDS:
-            return cached[1]
+            return cached[1], cached[2]
         with closing(self._connect()) as connection:
-            value = int(connection.execute(
-                "SELECT COUNT(*) FROM ledger_events"
-            ).fetchone()[0])
-        self._count_cache = (now, value)
-        return value
+            rows, used = connection.execute(
+                "SELECT COUNT(*), COALESCE(SUM(payload_bytes), 0) FROM ledger_events"
+            ).fetchone()
+        self._capacity_cache = (now, int(rows), int(used))
+        return self._capacity_cache[1], self._capacity_cache[2]
+
+    def count(self) -> int:
+        """Pending event count, cached briefly. See ``capacity``."""
+        return self.capacity()[0]
+
+    def admission_block(self):
+        """Why the next ``accept_memory_prefix`` moves nothing, or ``None``.
+
+        Both answers are compared against the same two bounds
+        ``_enqueue_prefix`` tests, so a non-``None`` result means the transfer
+        is provably empty rather than probably empty. Callers on the ingest
+        path use it to avoid paying a full state snapshot around a handoff that
+        can only accept zero events: a pinned spool otherwise charges one
+        snapshot per refused request for no progress at all.
+        """
+        rows, used = self.capacity()
+        if rows >= self.max_pending:
+            return "rows"
+        if self.max_bytes and used >= self.max_bytes:
+            return "bytes"
+        return None
 
     def oldest_age_seconds(self) -> float:
         with closing(self._connect()) as connection:

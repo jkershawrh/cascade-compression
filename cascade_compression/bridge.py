@@ -539,6 +539,25 @@ class CascadeBridge(LifecycleControls):
         self._classifier_recovery_error = ""
         self._ledger_memory_handoff_failures = 0
         self._ledger_memory_handoff_healthy = True
+        # Evidence for skipping a handoff attempt. A pinned spool made every
+        # refused request pay the checkpoint pair around a transfer that
+        # accepted zero events (measured on cascade-k8s 2026-12-09: 84,047
+        # audit events behind a 100,000-row spool, six snapshot writes per
+        # 20 s, one 17 MB file each). ``_ledger_memory_handoff_blocked`` says
+        # why the last attempt was skipped, and
+        # ``_ledger_memory_handoff_stall`` records the occupancy at which a
+        # paid attempt still moved nothing, so it is not paid again until the
+        # store changes or the pace elapses.
+        self._ledger_memory_handoff_deferred = 0
+        self._ledger_memory_handoff_blocked = None
+        self._ledger_memory_handoff_blocked_logged = False
+        self._ledger_memory_handoff_stall = None
+        # A repeat at identical occupancy is paced rather than latched: the
+        # event that cannot fit is inside the source, not the store, so waiting
+        # for the occupancy to change would never retry it at all.
+        self._ledger_memory_handoff_retry = max(
+            0.0, float(os.getenv("CASCADE_MEMORY_HANDOFF_RETRY_SECONDS", "60"))
+        )
         self._classifier_terminal_receipts = []
         self._classifier_terminal_evicted = 0
         self._classifier_terminal_max = max(1, int(os.getenv('CASCADE_CLASSIFIER_TERMINAL_RECEIPTS_MAX', '10000')))
@@ -2716,8 +2735,67 @@ class CascadeBridge(LifecycleControls):
         # advisory: admit can block a report, never the reverse
         return self.memory_archive.health_snapshot()
 
+    def _memory_handoff_occupancy(self):
+        """The occupancy an accept decision is made against.
+
+        Same tuple shape on both paths so a stall marker recorded on one is
+        never compared against the other.
+        """
+        if self._ledger_memory_store is not None:
+            return self._ledger_memory_store.capacity()
+        return (len(self._ledger_memory_pending), None)
+
+    def _memory_handoff_block(self):
+        """Why a handoff attempt provably moves nothing, or ``None``.
+
+        Two answers, neither predictive. Either the store reports that its own
+        row or byte bound is exhausted -- the same two bounds
+        ``_enqueue_prefix`` tests -- or a paid attempt already came back empty
+        at exactly this occupancy and the retry pace has not elapsed. The
+        second case is paced, not latched: the event that cannot fit lives in
+        the source, not the store, so keying on occupancy alone would starve it
+        forever.
+        """
+        if self._ledger_memory_store is not None:
+            reason = self._ledger_memory_store.admission_block()
+            if reason is not None:
+                return reason
+        elif len(self._ledger_memory_pending) >= self._ledger_memory_pending_max:
+            return "rows"
+        stall = self._ledger_memory_handoff_stall
+        if stall is not None:
+            occupancy, at = stall
+            if (occupancy == self._memory_handoff_occupancy()
+                    and time.monotonic() - at < self._ledger_memory_handoff_retry):
+                return "unchanged"
+        return None
+
     def _stage_memory_events(self):
         if not self.memory_archive or not self._ledger_url:
+            return True
+        if not self._memory_source_pending():
+            # Nothing to move, so nothing to defer: the counter below must only
+            # report refusals that had real work waiting behind them.
+            return True
+        blocked = self._memory_handoff_block()
+        if blocked is not None:
+            # Nothing can be removed, so nothing needs a checkpoint in front of
+            # it. Marking state dirty here would also report a pending snapshot
+            # forever, because the only thing that advanced was this refusal.
+            self._ledger_memory_handoff_deferred += 1
+            self._ledger_memory_handoff_blocked = blocked
+            if not self._ledger_memory_handoff_blocked_logged:
+                self._ledger_memory_handoff_blocked_logged = True
+                cap = (self._ledger_memory_store.max_pending
+                       if self._ledger_memory_store
+                       else self._ledger_memory_pending_max)
+                log.warning(
+                    "Memory event handoff cannot advance (%s): %d event(s) in "
+                    "a spool capped at %d, %d audit event(s) waiting; "
+                    "deferring retries instead of checkpointing zero-event "
+                    "transfers", blocked, self._memory_handoff_occupancy()[0],
+                    cap, self._memory_source_pending(),
+                )
             return True
         # Keep the same lock order as process/snapshot. The source checkpoint
         # precedes removal; crashes can replay a prefix, never silently lose it.
@@ -2745,13 +2823,30 @@ class CascadeBridge(LifecycleControls):
                     self._ledger_memory_pending.extend(events[:count])
                     return count
                 moved = self.memory_archive.transfer_events(accept, limit=self._ledger_memory_batch_size)
-                if moved and self._state_file:
+                if not moved:
+                    # The probe said there was room and the accept still took
+                    # nothing (an event larger than the remaining byte budget,
+                    # or a bound that moved underneath us). That snapshot is
+                    # paid once; record the occupancy and stop paying it until
+                    # the store actually changes. Nothing was removed, so no
+                    # second checkpoint is owed either.
+                    self._ledger_memory_handoff_deferred += 1
+                    self._ledger_memory_handoff_blocked = "unchanged"
+                    self._ledger_memory_handoff_stall = (
+                        self._memory_handoff_occupancy(), time.monotonic())
+                    self._ledger_memory_handoff_healthy = True
+                    return True
+                self._ledger_memory_handoff_stall = None
+                self._ledger_memory_handoff_blocked = None
+                self._ledger_memory_handoff_blocked_logged = False
+                if self._state_file:
                     self._mark_state_dirty()
-                if moved and self._state_file and not self._save_state():
+                if self._state_file and not self._save_state():
                     raise OSError("memory handoff checkpoint failed")
                 self._ledger_memory_handoff_healthy = True
                 return True
             except Exception:
+                self._ledger_memory_handoff_stall = None
                 self._ledger_memory_handoff_failures += 1
                 self._ledger_memory_handoff_healthy = False
                 self._emit_meta("meta_ledger_memory_overflow", "high",
@@ -3617,6 +3712,14 @@ class CascadeBridge(LifecycleControls):
         stats["memory_audit_source_pending"] = self._memory_source_pending()
         stats["memory_audit_handoff_healthy"] = self._ledger_memory_handoff_healthy
         stats["memory_audit_handoff_failures"] = self._ledger_memory_handoff_failures
+        # Health and flow are different claims. ``healthy`` says the handoff
+        # machinery works; it said True throughout a pinned-spool incident
+        # because a zero-event transfer is not an error. ``blocked`` and
+        # ``deferred`` say whether anything is actually moving, so a saturated
+        # spool cannot read as a flowing one.
+        stats["memory_audit_handoff_blocked"] = self._ledger_memory_handoff_blocked
+        stats["memory_audit_handoff_deferred"] = self._ledger_memory_handoff_deferred
+        stats["memory_audit_handoff_retry_seconds"] = self._ledger_memory_handoff_retry
         stats['verdict_catchup_complete'] = self._verdict_catchup_complete and self._verdict_authority_ready()
         stats['verdict_catchup_error'] = (
             'stale_coverage' if self._verdict_catchup_complete and not stats['verdict_catchup_complete']
