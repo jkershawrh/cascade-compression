@@ -647,6 +647,79 @@ held that size, with 2,060 of its 2,065 pages on the freelist, for the next elev
 file reuses, not growth of a backlog, and at 8.5 MB on a 50 Gi volume it does not justify a
 scheduled `VACUUM` or another stop.
 
+### Status (2026-12-09, closing): catch-up certifies on both instances, and the withholding is measured
+
+Both instances now run `cascade-oss-7ecc5d6@sha256:5e141169…`. `cascade-aap` was stopped before it
+was rolled, so its restore is exact: the image was set at `20:29:17Z` and the pod
+`cascade-aap-d84746fd8-vn2sd` was 1/1 at `20:29:44Z` with 0 restarts. Neither deployment sets
+`CASCADE_VERDICT_MAX_PAGES`, `CASCADE_VERDICT_PAGE_SIZE`, `CASCADE_VERDICT_MAX_SPAN_HOURS` or a
+promotion interval, so both run the shipped defaults — 128 pages of 500 rows, a 4 h span, a 30 s
+poll and a 300 s promotion interval; both set only `CASCADE_VERDICT_BOOTSTRAP_HOURS=1`. The page and
+span limits resolve through `min(default, env)`, so they can be lowered and never raised, which is
+why the 6.12 h cursor below could not be accommodated by lifting the span cap.
+
+aap resumed the interrupted cursor exactly: offset 30,000 of a 101,335-row window,
+`1796845334988`→`1796847173122`. Walk 1 picked up at `20:30:12.088Z` and reached the page at offset
+101,000 at `20:34:22.256Z`, 203 requests for that window across the interrupted walk and this one,
+the first logged at `20:12:54.881Z`. It refused to certify. The window's end was 1,289.1 s old at
+EOF, past the 1,200 s gate, so `verdict_catchup_complete` stayed false and
+`verdict_checked_through` stayed 0, and the watermark advanced only to `1796847173117`, 5 ms short
+of the window end. A resumed walk therefore cannot inherit authority from its own progress.
+
+Walk 2 took the window from `20:12:53.117Z` to `20:35:01.432Z`, 68,844 rows, and paged it in 138
+pages between `20:35:02.247Z` and `20:37:05.393Z`: 68,844 rows in 123 s, 560 rows/s. It hit the
+128-page ceiling once — `verdict_catchup_error` `page_limit` at offset 64,000, `20:36:41Z` — and
+finished on the next poll, because the ceiling bounds one poll rather than one window. The window's
+end was 124.0 s old at EOF, the window was certified, `verdict_catchup_complete` became true at
+`20:37:17Z`, and `checked_through` reached `1796848501432`. Steady state follows at one poll a
+cycle, 1 to 23 pages, with 36.06 s, 34.36 s and 35.65 s between polls. One `window_changed`
+occurred — a 2-page window to `20:37:44.336Z`, then a wider window from the same floor to
+`20:38:18.499Z`, 23 pages and 11,500 rows, certified at `20:38:27Z` — and it recovered on the first
+poll.
+
+`cascade-k8s` could not be restored the same way, and the difference is booked rather than smoothed
+over. Its saved cursor was at `page_limit` at `20:43:21Z` — offset 710,000 of 798,977, watermark
+`1796756836824` (`2026-12-08T19:07:16Z`) — and 6.12 h wide, past the 4 h span cap that cannot be
+raised. Instead of replaying that cursor, the shutdown save written at `20:43:10Z` (6,873,415 B) was
+replaced by a seed at `1796848133130` (`20:28:53.130Z`) that cleared the cursor; the seed wrote
+6,873,313 B. The range `1796756836824`→`1796848133130`, 25.36 h, holds **3,764,416** verdicts
+(`total_count` from the gateway, 4.73 s). Those verdicts were never read and never certified, and
+the instance is not cited as continuous authority across that gap.
+
+On the new build from `20:44:54Z`, k8s paged a 47,434-row window in 95 pages between
+`20:45:16.109Z` and `20:45:53.973Z` — 37.9 s, 1,252 rows/s — and certified at `20:46:17Z`, with
+`checked_through` `1796849115627`. Its watermark `1796849115560` is the newest row it actually
+observed, 67 ms before the window end, so the floor advanced to observation and not to the clock.
+
+The aap roll left one accounting residue, and it drained. The pair taken at the roll found 333 spool
+rows the snapshot did not name. `_complete_durable_restore` sends any row outside
+`_durable_recovered_accounted` through the else branch and counts every signal in it as a fresh
+admission, so those 333 were counted rather than lost: an over-count of at most 333 claims, the same
+class as the unnamed-row residue booked at `18:05:28Z`. The re-census at `20:56:44Z` (in-pod,
+read-only, skew 0.139 s, `quick_check ok`) found 51,037 snapshot ids, 51,037 spool rows and 51,037
+signals, with 221 `spooled_inflight`, 0 unnamed, 0 missing and 0 count mismatches; the snapshot was
+7,365,400 B (`sha256:5658ff5e68af`) against a 78,475,264 B spool. The residue has fully drained.
+
+The cost of the gate is now measured rather than assumed. `poll()` clears
+`_verdict_catchup_complete` on entry and sets it only at a strict EOF from a fresh window, so
+suppression authority is off for the whole of every poll. Sampled between `21:04:25Z` and
+`21:06:25Z` — 106 samples, about 1.1 s apart — 24 read false, 23% of samples. The two complete false
+runs were 16.8 s (`21:04:51.921`→`21:05:08.758`) and 13.3 s (`21:05:40.383`→`21:05:53.687`), and
+30.1 s of the 120.0 s measured span is 25%, with `checked_through` advancing at the end of each true
+run. Two coarser passes had read 3 of 40 and 4 of 20 false; the finer sample is the figure this
+entry stands on. At the current verdict density at least a quarter of wall time is spent without
+suppression authority, alternating with the ~35 s poll cycle.
+
+The fleet has exactly two consumers of `audit.verdict`. `cascade-aap` and `cascade-k8s` both page
+it; `cascade-memory` (`1790602842935`) and `cascade-knowledge` (`1790602870253`) carry watermarks
+from `2026-09-28` with `checked_through` 0 and an empty error, so neither has polled since. That
+resolves the interleaved pagination seen between `21:05:45.184Z` and `21:05:46.108Z`, where two
+self-consistent chains advanced different floors — `to=1796850338647` on client port 52946 and
+`to=1796850345442` on 52948 — from the same egress address. One bridge holds one cursor behind a
+non-blocking poll lock, so two distinct floors inside one second require two processes, and the
+gateway logs a single egress IP for every in-cluster caller, which is why the source address could
+not separate them. The duty cycle above describes aap; k8s withholds authority on its own schedule.
+
 ## What the historical evidence supports
 
 | Evidence | Bounded observation | Limit |
