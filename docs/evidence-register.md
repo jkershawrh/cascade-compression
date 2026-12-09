@@ -446,6 +446,76 @@ qualification of the public artifact. Strict verdict catch-up remains behind by 
 (window growth ~222/s against a ~33/s read rate), so `_verdict_authority_ready()` stays false
 and GCL suppression authority stays closed on these instances — a separate, still-open issue.
 
+### Status (2026-12-09, latest): one build across the fleet, and the roll was booked per instance
+
+Two owner-pushed commits landed on `origin/main` while the branch was being verified: `07f4488`
+(no cooling-off period for a false-negative demotion) and `2524d89` (the tier-3 dominant-noise
+window). The branch was 13 commits ahead and 2 behind, with only `CHANGELOG.md` overlapping, so
+the landing was a real merge rather than the fast-forward that had been planned: `1859391`,
+1,730 passed and 3 skipped, pushed. The instance roll was then booked per instance, because the
+cost is a property of the instance and not of the build.
+
+`cascade-memory` rolled at `17:47:47Z` and `cascade-knowledge` at `17:48:16Z`. Neither has a spool
+file, `classification_completion_pending` was 0 and the buffer empty; knowledge had last written
+at `2026-12-01T22:25:28Z`. Booked loss 0. Measured: 0 restarts, zero `cannot replay`, and both
+wrote the new shape on the first save with `outstanding` empty.
+
+`cascade-aap` was stopped before it was rolled, so its restore is checkable exactly. The
+`44f39ef` snapshot is the legacy shape, with `outstanding` as a list rather than a
+`work_id → count` map. The pair at `17:49:54.6Z` (snapshot 9,142,131 B,
+`sha256:794130e9…`, spool 78,475,264 B, skew 0.305 s) named 50,424 work ids against 50,424
+staged rows: 0 unnamed, 0 missing, 0 short. The scale to 0 completed at `17:53:27Z`, and the
+shutdown save moved accounting to `enqueued` 58,100,442 and `dropped` 58,026,467 with 50,363
+outstanding entries.
+
+With the pod gone, the final pair was taken from the PVC by a reader pod at `17:54:44.2Z`
+(snapshot 9,064,496 B, spool 78,475,264 B, `quick_check ok`, skew 0.331 s). The dry-run harness
+was calibrated first by replaying the `17:31` k8s pair, which it reproduced on all seven counters
+exactly, and against the final pair it predicted `enqueued` 58,100,442, `dispatched` 392,533,
+`classified` 16,691, `failed` 6,601, `dropped` 58,026,663, `in_flight` 369,241 and `unattributed`
+368,910. The pod that started at `17:56:13Z` (`cascade-oss-1859391@sha256:a7cf854d…`) was ready
+13 s later, and its first `/stats` — read while `process.enqueued` was still 0 — returned those
+seven values unchanged. `dropped` exceeded the snapshot floor 58,026,467 by 196, the shed at aap's
+64 MiB `CASCADE_LLM_BUFFER_BYTES`, which is the same 196 the dry run measured.
+
+The `VACUUM` ran in the same window, from the reader pod, as `VACUUM INTO` followed by
+`integrity_check`, a row-count comparison and an atomic swap: verdict-receipts 8,739,418,112 →
+382,300,160 B in 24 s with 511,577 receipts before and after and `ok`; ledger-memory 31,653,888 →
+20,480 B; ledger-receipts 15,552,512 → 20,480 B. `/state` went from 8.4 GB to 535 MB, and the
+pre-vacuum copies were deleted only after the replacement pod had booted and restored against the
+compacted files.
+
+The measurement the window was really for: the `44f39ef` snapshot re-serialized 50,363
+spool-owned work items into `outstanding` on every save at 9,064,496 B. The same instance under
+this build writes 7,109,189 B, with `spooled` carrying 50,099 integer counts, `spooled_inflight`
+275 and `outstanding` empty. That shape was read back at `18:02:11Z` without another restart:
+`in_flight` 369,241 identical, `enqueued` +11 from unnamed rows, `dropped` +256 from the cap, and
+`unattributed` unmoved.
+
+`cascade-k8s` was rolled without a stop, and that choice cost the exact check. The booked pair at
+`18:05:28Z` (skew 0.741 s) held 86,458 staged rows / 263,170 signals, with 295 unnamed rows /
+463 signals, 0 missing and 0 short; it predicted `enqueued` 10,174,949, `dispatched` 2,364,808,
+`classified` 279,122, `failed` 74,891, `dropped` 9,555,448, `in_flight` 1,942,911 and
+`unattributed` 1,940,593. The roll was issued at `18:06:23Z`; the new pod started `18:07:24Z`,
+restored at `18:07:36Z`, logged zero `cannot replay`, and held 0 restarts with `/health` 20 of 20
+(p50 2 ms, max 164 ms).
+
+Because the old pod was not stopped first, the restore consumed its shutdown save, which
+superseded the booked pair, and the replacement pod's first save had already overwritten that
+snapshot by `18:08:01Z`. The live counters are therefore the booked prediction plus traffic the
+pair never saw, and only the closed flows stay comparable to the booking: `unattributed`
+1,940,593 and `failed` 74,891 are unmoved. Backing the process block out of the open flows gives
+inherited `enqueued` 10,174,814 (10,175,349 − 535) and `dropped` 9,555,560 (9,555,561 − 1), and
+`in_flight` 1,945,818 (1,950,730 − 4,912 dispatched since start, with `classified` and `failed`
+still 0) against a process block that reports `inherited_work` 1,945,819 — a one-signal difference
+this entry does not explain. `dropped` sits 112 above the booked floor,
+the same class as the 478 boot eviction discards booked at the `17:32` boot, and the remainder of
+the distance from the booking is ingress received between the pair and the shutdown save. An exact
+equality check on a live instance therefore requires stopping it first, as aap was, or capturing
+the shutdown save from the PVC before the replacement starts. The k8s image also carries the two
+suppression commits, so that instance's suppression behaviour changed with the roll; nothing about
+that behaviour is measured here beyond the counters and `/health`.
+
 ## What the historical evidence supports
 
 | Evidence | Bounded observation | Limit |
