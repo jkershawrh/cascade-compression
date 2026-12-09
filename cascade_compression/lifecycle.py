@@ -213,9 +213,11 @@ class LifecycleControls:
                     self._qualification_evidence[key] = record
                 record['noise' if is_noise else 'important'] += 1
                 record['last_observed_at'] = datetime.now(timezone.utc).isoformat()
+            withdrawn = False
             if not is_noise and (kind in self._activated_types or self._activated_contexts.get(kind)):
                 # A negative validation result immediately withdraws authority;
                 # it need not wait for an asynchronous promotion interval.
+                withdrawn = True
                 self._deactivate_agent(kind)
                 for name, metrics in self._agent_metrics.items():
                     if metrics.config.get('signal_type') == kind and metrics.tier in {'nano','micro','macro'}:
@@ -226,9 +228,23 @@ class LifecycleControls:
                     self._context_activation_timestamps.pop(f'{kind}:{ctx}', None)
                 self._activated_contexts[kind].clear()
                 self._flush_promotion_events()
-            if not is_noise and self._state_file and not self._save_state():
-                self._fence_learning('negative validation could not be durably checkpointed')
-                return False
+            if not is_noise and self._state_file:
+                # Only the completion path calls this method, and that path
+                # already owns the ack gate: the spool row of a result is not
+                # deleted until a snapshot contains its marker
+                # (classification_completion.acknowledge).
+                #
+                # A withdrawn authority is a safety decision and still pays the
+                # strict write, so a crash cannot restore an agent that a
+                # negative result had already demoted. A count-only advance
+                # carries no authority of its own; deferring it means a crash
+                # inside the window replays the result together with its count,
+                # which is worth one snapshot per window instead of one per
+                # negative result on the LLM worker thread.
+                saved = self._save_state() if withdrawn else self._save_state(settle=True)
+                if not saved:
+                    self._fence_learning('negative validation could not be durably checkpointed')
+                    return False
             return True
 
     def _restored_authority_valid(self, kind, pattern):

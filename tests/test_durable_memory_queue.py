@@ -649,6 +649,11 @@ class TestWaitForLLM:
             bridge.close()
 
     def test_wait_for_llm_true_when_spool_drains(self, durable_env, monkeypatch):
+        # Strict configuration: this asserts the row is gone as soon as the
+        # result is applied. Inside the coalescing window the delete waits for
+        # the snapshot that proves it (classification_completion.acknowledge),
+        # which the trailing clock owns, so the row is legitimately still there.
+        monkeypatch.setenv("CASCADE_STATE_SAVE_MIN_INTERVAL_SECONDS", "0")
         bridge = CascadeBridge()
         try:
             assert bridge._enqueue_llm_signals([make_signal()])

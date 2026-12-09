@@ -92,9 +92,16 @@ def test_coalesced_completion_and_audit_survive_restart(files):
 
 
 @pytest.mark.parametrize("seam", ["retained", "applied", "acknowledged"])
-def test_process_exit_preserves_exactly_one_local_transition_per_member(files, seam):
+def test_process_exit_preserves_exactly_one_local_transition_per_member(
+        files, seam, monkeypatch):
     import subprocess
     import sys
+    # Strict configuration: the seam this test crashes at is a snapshot that
+    # the coalescing window is allowed to defer, so pin the window shut and
+    # keep the guarantee explicit. The coalesced behaviour -- the cursor
+    # replaying instead of the snapshot landing -- is pinned separately by
+    # test_coalesced_completion_replays_rather_than_losing_a_member.
+    monkeypatch.setenv("CASCADE_STATE_SAVE_MIN_INTERVAL_SECONDS", "0")
     # The child exits inside an actual checkpoint/SQLite commit, before the
     # worker can run cleanup. The parent opens the same two stores twice.
     child = """
@@ -151,6 +158,9 @@ b.wait_for_llm(4)
 @pytest.mark.parametrize("replaced", [False, True])
 def test_ambiguous_checkpoint_fences_and_never_overwrites_committed_state(files, monkeypatch, replaced):
     from cascade_compression import bridge as module
+    # Strict configuration: an uncertain write must fence immediately, and a
+    # deferred write is not an uncertain one (see _defer_state_save).
+    monkeypatch.setenv("CASCADE_STATE_SAVE_MIN_INTERVAL_SECONDS", "0")
     b = CascadeBridge(llm_url="http://fixture.invalid")
     try:
         entry, links = admitted(b)
@@ -570,6 +580,11 @@ def test_evicted_classification_target_abandons_member_without_fencing(files, mo
     """
     from cascade_compression.cascade.memory import MemoryArchive
 
+    # Strict configuration: the assertion below reads the journal off disk, so
+    # the checkpoint that records it must actually be written. Inside the
+    # coalescing window this record legitimately rides the trailing clock and
+    # the on-disk journal still says "pending".
+    monkeypatch.setenv("CASCADE_STATE_SAVE_MIN_INTERVAL_SECONDS", "0")
     b = CascadeBridge(llm_url="http://fixture.invalid")
     try:
         entry, links = admitted(b)
@@ -728,6 +743,9 @@ def test_retained_work_from_a_different_identity_is_discarded_not_fatal(files, m
     """
     from cascade_compression.cascade.memory import MemoryArchive
 
+    # Strict configuration: the restart below must find the retained journal
+    # on disk to have anything to discard.
+    monkeypatch.setenv("CASCADE_STATE_SAVE_MIN_INTERVAL_SECONDS", "0")
     b = CascadeBridge(llm_url="http://fixture.invalid")
     try:
         entry, links = admitted(b)

@@ -57,7 +57,19 @@ def fence(bridge, reason):
 
 
 def retain(bridge, entry, result):
-    """Persist the decision and original targets before publishing any labels."""
+    """Retain the decision and original targets before publishing any labels.
+
+    Coalesced (``settle=True``): the labels this record will publish reach disk
+    in the same snapshot as the record itself, and ``acknowledge`` will not
+    delete the spool row until that snapshot lands. What a crash inside the
+    window costs is the work, not the evidence -- the spool re-classifies it,
+    which is the trade the coalescing window already makes for the two call
+    sites around admission. Retention used to pay a full snapshot here *and*
+    another in ``apply`` below, on the LLM worker thread, once per result: on
+    cascade-k8s 2026-12-09 (image c2b45d0) that was 59 MB of JSON serialized
+    twice per classification, ~2.4 s of GIL at ~0.4 results/s, which is what
+    starved ``/health`` past its 5 s liveness deadline.
+    """
     with bridge._lifecycle_lock:
         if bridge._classifier_recovery_error:
             return False
@@ -79,7 +91,14 @@ def retain(bridge, entry, result):
             bridge._completion_pending[work_id] = record
             with bridge._llm_queue_lock:
                 bridge._classifier_inflight[work_id] = entry
-            if not bridge._save_state():
+            # The settle short-circuit in ``_save_state`` only skips a write
+            # when the snapshot is already known to contain this state. The
+            # journal is not part of the archive fingerprint, so advancing the
+            # generation is what makes that judgement true here: without it a
+            # retained record is in memory but absent from disk, and a restart
+            # replays a result it could have restored.
+            bridge._mark_state_dirty()
+            if not bridge._save_state(settle=True):
                 raise OSError("classification result checkpoint failed")
         except Exception as exc:
             fence(bridge, f"classification result retention failed: {exc}")
@@ -170,6 +189,9 @@ def restore(bridge, state):
         if record["result"]["classifier_identity"] == bridge._classifier_identity()
     }
     bridge._completion_ack = ack
+    # Restored markers came out of the snapshot, so they are durable by
+    # construction: the next drain may delete their rows.
+    bridge._acked_durable = set(ack)
     owned = pending.keys() | ack
     bridge._durable_staged_entries = [
         e for e in bridge._durable_staged_entries if e["_work_id"] not in owned
@@ -201,11 +223,31 @@ def restore(bridge, state):
 
 
 def acknowledge(bridge):
-    """A committed marker makes both sides of a lost SQLite ack replay-safe."""
-    if not bridge._completion_ack:
+    """A committed marker makes both sides of a lost SQLite ack replay-safe.
+
+    The delete is gated on the marker being *durable*, not merely present. A
+    retained result and the labels it publishes reach disk in the same
+    snapshot, so deleting the spool row on an in-memory marker would make the
+    removal durable while the decision it stands for was not: a crash then
+    leaves no row to replay and no snapshot to restore from, which is the one
+    way a classification can disappear without being counted. A marker whose
+    snapshot has not landed yet is therefore not deleted, and its row replays
+    -- at worst a duplicate classification, never a silent loss.
+
+    With no state file there is no snapshot to wait for, so an in-memory
+    marker is the whole record and the row may go at once.
+    """
+    ready = [work_id for work_id in bridge._completion_ack
+             if work_id in bridge._acked_durable
+             or not getattr(bridge, "_state_file", None)]
+    if not ready:
+        # Nothing durably acknowledged. The coalescing window owes the
+        # snapshot that carries these markers; the drain clock retries, so
+        # returning False here would close the gate for a state that is
+        # healthy and has an owner.
         return True
     with bridge._llm_queue_lock:
-        for work_id in bridge._completion_ack:
+        for work_id in ready:
             bridge._mark_durable_locked({"_work_id": work_id}, delete=True)
         try:
             if not bridge._flush_durable_locked():
@@ -214,7 +256,8 @@ def acknowledge(bridge):
             # SQLite may have deleted the row before the caller lost the reply.
             # Keep the checkpointed marker and retry the idempotent delete.
             return False
-        bridge._completion_ack.clear()
+        bridge._completion_ack.difference_update(ready)
+        bridge._acked_durable.difference_update(ready)
         return True
 
 
@@ -292,6 +335,9 @@ def shed_expired(bridge, work_id):
         "been unavailable for %.0f s (bound %.0f s), %d member(s) never "
         "applied", work_id, age, max_age, unapplied)
     del bridge._completion_pending[work_id]
+    # The record left the journal and the counts moved; the snapshot has to
+    # carry both.
+    bridge._mark_state_dirty()
     with bridge._llm_queue_lock:
         bridge._classifier_inflight.pop(work_id, None)
         bridge._llm_accounting_dropped += unapplied
@@ -388,6 +434,9 @@ def apply(bridge, work_id):
                 if bridge._durable_queue is not None:
                     bridge._completion_ack.add(work_id)
                 finished = True
+                # The journal and ack set left memory; only a snapshot can
+                # record that, so the short-circuit must not skip it.
+                bridge._mark_state_dirty()
                 # `members` is the record's applied set at completion: the
                 # prefix applied by earlier passes plus this pass's survivors
                 # (dead members were pruned before the loop). An empty set
@@ -419,7 +468,15 @@ def apply(bridge, work_id):
                     # ledger -- this path runs on every refusal and the
                     # ledger is contacted on none of them.
                     return False
-            if not bridge._save_state():
+                # The cursor advanced, which only the snapshot can express.
+                bridge._mark_state_dirty()
+            # Coalesced (settle=True) for the same reason as retain(): the ack
+            # marker this record adds is not deleted from the spool until a
+            # snapshot containing it lands, so riding the window can only cost
+            # a replay, never a silent loss. Every member resolved here -- the
+            # survivors applied to the archive, the dead ones counted as
+            # dropped -- is in the same snapshot as the marker.
+            if not bridge._save_state(settle=True):
                 raise OSError("classification application checkpoint failed")
         except Exception as exc:
             for memory, label, modified, evidence in original.values():

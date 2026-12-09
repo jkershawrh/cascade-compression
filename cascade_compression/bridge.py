@@ -522,6 +522,11 @@ class CascadeBridge(LifecycleControls):
         self._executing_work_ids = set()
         self._completion_pending = {}
         self._completion_ack = set()
+        # The ack markers that a completed snapshot actually contains. A marker
+        # in ``_completion_ack`` is only an intention until one of these lands;
+        # deleting its spool row on an in-memory marker would make the delete
+        # durable while the decision it stands for is not.
+        self._acked_durable = set()
         # The verdict of the last real drain, and the member set it was
         # computed over. Readiness reads it; only completion.resume() writes
         # it. The verdict describes the *destination*: a drain that committed
@@ -1193,7 +1198,14 @@ class CascadeBridge(LifecycleControls):
             return
         while True:
             with self._llm_queue_lock:
-                if self._completion_pending or self._completion_ack or self._classifier_recovery_error:
+                # An ack marker awaiting its snapshot is not a reason to hold
+                # dispatch: the work behind it is finished and its spool row is
+                # already safe to delete, so dispatching more cannot grow the
+                # journal past the window's worth of results. A marker that is
+                # *not* durable still cannot be deleted, and it is the drain
+                # clock, not this loop, that owns landing it. Unapplied results
+                # still stop dispatch here, as before.
+                if self._completion_pending or self._classifier_recovery_error:
                     return
                 try:
                     # Reclaim expired rows before retrying a capacity-blocked write.
@@ -3267,22 +3279,33 @@ class CascadeBridge(LifecycleControls):
             target = self._state_gen
             if (settle and target and self._saved_gen >= target
                     and self._saved_archive_fingerprint
-                    == self._archive_fingerprint()):
-                # Both halves must agree. A generation that was already
+                    == self._archive_fingerprint()
+                    and self._acked_durable >= self._completion_ack):
+                # All three halves must agree. A generation that was already
                 # covered by a completed snapshot is not the only way a
                 # settle write can be redundant: an archive mutation that
                 # never advanced the generation (a form, an eviction, a
                 # queued audit event) is exactly what
                 # ``_state_save_pending`` reports, and returning True here
                 # without a write would report those bytes as landed.
+                #
+                # The ack set is the third half: a marker added after the last
+                # snapshot is not covered by it, and reporting success here
+                # would let ``acknowledge`` delete a spool row whose decision
+                # no snapshot contains.
                 return True
             if settle and self._defer_state_save():
                 return True
+            # ``_save_state_locked`` serializes this set under the same lock, so
+            # this is exactly what the snapshot will contain. On success it is
+            # also exactly what ``acknowledge`` may now delete.
+            durable_ack = frozenset(self._completion_ack)
             saved = self._save_state_locked()
             if saved:
                 self._last_state_save = time.monotonic()
                 self._saved_gen = max(self._saved_gen, target)
                 self._saved_archive_fingerprint = self._archive_fingerprint()
+                self._acked_durable = set(durable_ack)
             return saved
 
     def _defer_state_save(self) -> bool:
@@ -3760,6 +3783,10 @@ class CascadeBridge(LifecycleControls):
         stats["llm_max_inflight"] = self._llm_max_inflight
         stats["classification_completion_pending"] = len(self._completion_pending)
         stats["classification_ack_pending"] = len(self._completion_ack)
+        # Markers whose snapshot has not landed yet: their spool rows are
+        # deliberately still present (see classification_completion.acknowledge).
+        stats["classification_ack_awaiting_snapshot"] = len(
+            self._completion_ack - self._acked_durable)
         stats["classification_recovery_error"] = self._classifier_recovery_error
         stats["memory_audit_source_pending"] = self._memory_source_pending()
         stats["memory_audit_handoff_healthy"] = self._ledger_memory_handoff_healthy
@@ -4073,6 +4100,18 @@ class CascadeBridge(LifecycleControls):
                     return False
                 self._dispatch_llm_batches()
             if queued == 0 and active == 0:
+                # A marker whose snapshot has not landed is deliberately not
+                # deleted (see classification_completion.acknowledge), so its
+                # row would keep this method reporting incomplete evidence for
+                # a whole coalescing window. This caller asks whether the
+                # evidence is *complete*, which makes it a forced writer: pay
+                # the owed snapshot now, then let resume delete the rows it
+                # proves. The set is read without the queue lock on purpose --
+                # the save path takes the lifecycle lock, and holding the
+                # queue lock here would invert that order.
+                if self._completion_ack - self._acked_durable:
+                    if not self._save_state():
+                        return False
                 if not completion.resume(self):
                     return False
                 if self._durable_queue is None:
