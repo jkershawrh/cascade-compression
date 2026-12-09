@@ -512,9 +512,30 @@ this entry does not explain. `dropped` sits 112 above the booked floor,
 the same class as the 478 boot eviction discards booked at the `17:32` boot, and the remainder of
 the distance from the booking is ingress received between the pair and the shutdown save. An exact
 equality check on a live instance therefore requires stopping it first, as aap was, or capturing
-the shutdown save from the PVC before the replacement starts. The k8s image also carries the two
-suppression commits, so that instance's suppression behaviour changed with the roll; nothing about
-that behaviour is measured here beyond the counters and `/health`.
+the shutdown save from the PVC before the replacement starts. The k8s image also carries the two suppression commits. One of them, `07f4488`, changes a
+docstring, two tests and `CHANGELOG.md` and touches no runtime path, so it cannot alter
+behaviour. The other, `2524d89`, is a real fix: `DominantNoiseSuppressor.process` expired every
+`_seen` entry at the 300 s default before consulting a type's own window, so a type holding tier 3
+(3,600 s) lost its entry after five minutes and was delivered again.
+
+That fix was observed on the instance for 556 s, sampled ten times between `18:14:05Z` and
+`18:23:21Z` at 7.1 signals/s. Nothing was activated in the window: `activated_agents` was empty at
+every sample, `contextual_suppressor_count` was 0, and every entry in `top_noise_types` reported
+`activated: false`. `pool_low`'s noise count held at exactly 49,313 across all ten samples while
+overall `noise` moved 0 → 5. The fix is therefore unreached rather than verified, and the reason
+is structural rather than the length of the window: the suppressor holds a type only after
+activation, which requires at least 200 classified-noise samples and zero important ones, while
+tier 3 requires at least 50,000 noise samples on an already-activated type. The only type with
+the volume is `pool_low`, whose restored record is 57,066 samples of which 7,753 are important —
+excluded from activation for as long as that record stands, so it can never receive the 3,600 s
+window. Until a zero-important type crosses 50,000 samples, tier 3 has no holder on this instance
+and delivery counts cannot measure the change.
+
+The same night, aap's `ledger-memory` file reached 8,458,240 B within six minutes of boot and then
+held that size, with 2,060 of its 2,065 pages on the freelist, for the next eleven minutes
+(`18:12:13Z` to `18:23:21Z`). The post-`VACUUM` regrowth is a working-set high-water mark that the
+file reuses, not growth of a backlog, and at 8.5 MB on a 50 Gi volume it does not justify a
+scheduled `VACUUM` or another stop.
 
 ## What the historical evidence supports
 
