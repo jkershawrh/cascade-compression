@@ -87,8 +87,8 @@ Found by a 2026-11-17 review of the deployed instances. None of these are in
   answer it. Admission refuses a normal-lane entry once that lane's own FIFO
   head has already waited longer than the archive's measured residency
   (`CASCADE_LLM_QUEUE_RESIDENCY_FRACTION`, default 1.0; 0 disables), which is
-  a measurement of the queue, never a prediction, and fails open while the
-  formation rate is unknown. The priority lane is exempt, and is not used as
+  a measurement of the queue, never a prediction, and fails open while
+  turnover is unknown. The priority lane is exempt, and is not used as
   evidence for a normal entry, because it is dispatched ahead of that
   backlog. Dispatch also resolves entries whose linked memories are already
   gone before spending a model call; the eviction is final, since
@@ -100,6 +100,28 @@ Found by a 2026-11-17 review of the deployed instances. None of these are in
   carry the rate. Regression tests:
   `tests/test_llm_admission_residency.py` (19; 5 fail with either bound
   removed).
+- Measure residency from evicted-memory lifetimes, and expose both doors in
+  `/stats`. The first roll (cascade-aap 2026-12-10 16:43Z) proved the
+  pre-dispatch bound and disproved the residency estimate. Formation arrives
+  in bursts there (+262 then +2,015 within 4 s), so `capacity / rate` swung
+  across 96.5, 314, 424, 661, 938, 3.96, 330, 91, 432, 663, 930 and 1,091 s
+  in 60 s of sampling, and a restart collapsed it to 1.445 s (a 6,900/s
+  implied rate) instead of failing open -- a burst drove the budget below the
+  queue head and shed fresh, applicable work. Residency is now the median of
+  the observed `formed_at`-to-eviction lifetimes of recently evicted memories,
+  one sample per eviction (capacity and consolidation eviction alike), so
+  arrivals bunching up cannot move it; it stays 0.0 until 64 lifetimes have
+  been observed, which keeps admission open after a restart or capacity
+  change. `/stats` now reports `llm_shed_target_expired`,
+  `llm_shed_target_expired_by_severity` and
+  `llm_dropped_dead_target_predispatch`. That roll retired 53,247 members
+  before dispatch, but the total was readable only by scraping the throttled
+  log lines, because `get_stats()` never exposed the counters the state
+  snapshot carried. `/memories/stats` also reports `residency_samples`, so a
+  measured residency can be told apart from a fail-open 0.0. Regression
+  tests: `tests/test_llm_admission_residency.py` (25; 5 fail with either bound
+  removed, 1 with the median replaced by a mean, 1 with capacity evictions
+  left unsampled, 1 with the door counters removed from `/stats`).
 
 ## 0.2.1rc1 - 2026-11-12
 

@@ -14,7 +14,6 @@ import hashlib
 import json
 import math
 import threading
-import time
 from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -42,16 +41,19 @@ _EVICTION_FRACTION = 0.1
 # (production, 2026-11-12: /health latency 0.1s -> 10s+, liveness kills).
 _EVICTION_MAX_BATCH = 1024
 
-# Formation-rate window behind residency_seconds(). A rolling window over
-# real timestamps is exact and has no seed skew: seeding from a single
-# tiny inter-arrival would report an absurd rate (and therefore an absurdly
-# short residency) for the first seconds after startup, which is the
-# direction that sheds work instead of failing open. At the measured aap
-# rate (44.7/s) 256 formations span ~5.7 s.
-_FORMATION_WINDOW = 256
-# Marks required before the rate is trusted at all. Below this the span is
-# too short for a handful of fast formations not to dominate the estimate.
-_FORMATION_MIN_SAMPLES = 64
+# Evicted-memory lifetimes behind residency_seconds(). Each eviction is one
+# direct observation of how long a memory actually lived, which is exactly
+# the quantity the admission bound needs.
+#
+# This replaced an estimate of `capacity / formation rate`, which measured
+# burstiness rather than turnover: on cascade-aap (2026-12-10) formation
+# arrived in bursts (+262 then +2,015 within 4 s), so the estimate swung
+# between 4 s and 1,091 s and admission shed fresh, applicable work whenever
+# a burst sat in the window. Lifetimes do not move when arrivals bunch up.
+_RESIDENCY_WINDOW = 256
+# Lifetimes required before the estimate is trusted. Below this the median of
+# a few evictions is not yet the archive's turnover, so callers fail open.
+_RESIDENCY_MIN_SAMPLES = 64
 
 
 @dataclass
@@ -384,6 +386,29 @@ def _parse_signal_id(value) -> Optional[UUID]:
         return None
 
 
+def _parse_formed_at(value) -> Optional[datetime]:
+    """Parse a memory's formation time, or return None if it cannot be read.
+
+    Timestamps cross serialization boundaries (state restore, federation
+    import), so both ``+00:00`` and ``Z`` forms occur, and a naive value is
+    read as UTC. An unreadable value is reported as unknown rather than
+    guessed at, because residency_seconds() drives a bound that discards
+    work.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 def _extract_features(signal: Signal) -> Dict[str, float]:
     features = {}
     for key, value in signal.content.items():
@@ -448,10 +473,13 @@ class MemoryArchive:
             sort_keys=True).encode())
         self._formed_total = 0
         self._evictions_total = 0
-        # Monotonic timestamps of recent formations, newest last. Feeds
+        # Lifetimes (seconds) of recent evictions, newest last. Feeds
         # residency_seconds(), which admission control uses to refuse work
-        # that cannot be applied in time.
-        self._formation_marks: Deque[float] = deque(maxlen=_FORMATION_WINDOW)
+        # that cannot be applied in time. Not persisted: after a restore the
+        # first evictions re-measure turnover from the restored memories'
+        # own formation times, and until enough exist the estimate is 0.0,
+        # which callers read as "no measurement" and fail open on.
+        self._lifetime_samples: Deque[float] = deque(maxlen=_RESIDENCY_WINDOW)
         # Insertion-ordered dict: O(1) membership for the hot eviction and
         # store dedup paths. A plain list made membership O(n) with n up to
         # 2x capacity — ~100M comparisons per admission at 50K capacity
@@ -732,6 +760,9 @@ class MemoryArchive:
             memory.strength, memory.consolidation_count = strength, count
             memory.last_consolidated_at = now
             memory.last_modified_at = now
+        # Consolidation eviction is the same loss as capacity eviction for
+        # anything relying on residency, so it feeds the same measurement.
+        self._note_eviction_lifetimes_unlocked(to_evict)
         for memory in to_evict:
             self._add_to_rejection_set(memory.content_hash)
             self._hash_index.pop(memory.content_hash, None)
@@ -934,6 +965,7 @@ class MemoryArchive:
         # Reserve both eviction and formation events before changing the archive.
         self._queue_events([MemoryEvent(m.memory_id, "evicted", details={
             "final_strength": m.strength, "reason": "capacity"}) for m in victims] + [event])
+        self._note_eviction_lifetimes_unlocked(victims)
         for victim in victims:
             self._add_to_rejection_set(victim.content_hash)
             self._hash_index.pop(victim.content_hash, None)
@@ -942,41 +974,59 @@ class MemoryArchive:
         self._memories[memory.memory_id] = memory
         self._hash_index[memory.content_hash] = memory.memory_id
         self._formed_total += 1
-        self._note_formation_unlocked()
 
-    def _note_formation_unlocked(self) -> None:
-        """Record one formation so the rate can be measured over real time."""
-        self._formation_marks.append(time.monotonic())
+    def _note_eviction_lifetimes_unlocked(self, memories, *,
+                                          now: Optional[datetime] = None) -> None:
+        """Record how long each memory that is being evicted actually lived.
 
-    def _formation_rate_unlocked(self) -> float:
-        """Formations per second across the retained window, or 0.0 if unknown."""
-        marks = self._formation_marks
-        if len(marks) < _FORMATION_MIN_SAMPLES:
-            return 0.0
-        span = marks[-1] - marks[0]
-        if span <= 0.0:
-            return 0.0
-        return (len(marks) - 1) / span
+        One sample per eviction, taken from the memory's own ``formed_at``.
+        Eviction is the only event that proves an age, so this measures
+        turnover directly rather than inferring it from formation arrivals.
+        An unparseable timestamp is skipped: a fabricated sample would move
+        the admission bound without evidence.
+        """
+        if now is None:
+            now = datetime.now(timezone.utc)
+        batch = memories
+        if len(batch) > _RESIDENCY_WINDOW:
+            # A capacity eviction can retire 1,024 memories at once, and the
+            # window keeps 256 samples regardless. Measure an even slice
+            # instead of parsing a thousand timestamps under the archive lock
+            # to throw most of them away; every victim in a batch died at the
+            # same moment, so the slice is representative of the batch.
+            stride = len(batch) / float(_RESIDENCY_WINDOW)
+            batch = [batch[int(index * stride)] for index in range(_RESIDENCY_WINDOW)]
+        for memory in batch:
+            formed = _parse_formed_at(memory.formed_at)
+            if formed is None:
+                continue
+            lifetime = (now - formed).total_seconds()
+            if lifetime > 0.0 and math.isfinite(lifetime):
+                self._lifetime_samples.append(lifetime)
 
     @_archive_locked
     def residency_seconds(self) -> float:
-        """How long a newly formed memory is expected to survive.
+        """How long an admitted memory has actually survived, or 0.0 if unknown.
 
-        Capacity divided by the measured formation rate. The archive evicts to
-        stay at capacity, so this is observed turnover, not a policy constant.
+        Median of the observed lifetimes of recently evicted memories. The
+        archive evicts to stay at capacity, so this is measured turnover, not
+        a policy constant, and it does not move when formations arrive in
+        bursts -- the failure that made the previous rate-based estimate
+        swing from 4 s to 1,091 s and shed fresh work.
 
-        The comparison it feeds is sound even while the archive is still
-        filling: a queued entry older than capacity/rate was enqueued before
-        at least `capacity` further memories formed, so a full turnover has
-        happened since -- the loss is an inference from counts, not a
-        prediction about the future. Returns 0.0 when the rate is not yet
-        known, which callers must read as "no measurement" and fail open on,
-        never as "shed everything".
+        Callers must read 0.0 as "no measurement" and fail open on it, never
+        as "shed everything". It is 0.0 until ``_RESIDENCY_MIN_SAMPLES``
+        evictions have been observed, which includes the first minutes after
+        a restart or a capacity change.
         """
-        rate = self._formation_rate_unlocked()
-        if rate <= 0.0:
+        samples = self._lifetime_samples
+        if len(samples) < _RESIDENCY_MIN_SAMPLES:
             return 0.0
-        return self._max_capacity / rate
+        ordered = sorted(samples)
+        middle = len(ordered) // 2
+        if len(ordered) % 2:
+            return ordered[middle]
+        return (ordered[middle - 1] + ordered[middle]) / 2.0
 
     @_archive_locked
     def pending_event_count(self):
@@ -1145,6 +1195,7 @@ class MemoryArchive:
             "formed_total": self._formed_total,
             "evictions_total": self._evictions_total,
             "residency_seconds": round(self.residency_seconds(), 3),
+            "residency_samples": len(self._lifetime_samples),
             "instance_id": self._instance_id,
             "avg_strength": sum(strengths) / len(strengths) if strengths else 0.0,
             "min_strength": min(strengths) if strengths else 0.0,

@@ -1686,10 +1686,10 @@ class CascadeBridge(LifecycleControls):
         """How long a classification result may wait and still be applicable.
 
         The bound in seconds, or 0.0 when it must not bind: no archive, no
-        measurement yet, or the operator turned it off. A zero rate means the
-        estimate is unknown (restart, idle instance) and admission stays open,
-        so this can only refuse work after it has measured that refusal is
-        correct.
+        measurement yet, or the operator turned it off. A zero residency means
+        turnover is not yet known (restart, idle instance, capacity change) and
+        admission stays open, so this can only refuse work after it has
+        measured that refusal is correct.
         """
         fraction = self._llm_admission_window_fraction
         if fraction <= 0.0 or self.memory_archive is None:
@@ -4099,6 +4099,14 @@ class CascadeBridge(LifecycleControls):
         stats["llm_dropped"] = self._llm_dropped
         stats["llm_dropped_by_severity"] = dict(self._llm_dropped_by_severity)
         stats["llm_dropped_target_evicted"] = self._llm_dropped_target_evicted
+        # The two admission doors. Their effect is a decision about work that
+        # was never dispatched, so it is invisible in `llm_dropped` alone --
+        # and a door that cannot be read cannot be held to account.
+        stats["llm_shed_target_expired"] = self._llm_shed_target_expired
+        stats["llm_shed_target_expired_by_severity"] = dict(
+            self._llm_shed_target_expired_by_severity)
+        stats["llm_dropped_dead_target_predispatch"] = (
+            self._llm_dropped_dead_target_predispatch)
         stats["llm_dropped_audit_unavailable"] = self._llm_dropped_audit_unavailable
         stats["llm_buffer_bytes"] = self._llm_buffer_bytes
         stats["llm_buffer_max_bytes"] = self._llm_max_buffer_bytes

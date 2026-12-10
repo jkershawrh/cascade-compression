@@ -17,7 +17,8 @@ import pytest
 
 from cascade_compression.bridge import CascadeBridge
 from cascade_compression.cascade.memory import (
-    _FORMATION_WINDOW,
+    _RESIDENCY_MIN_SAMPLES,
+    _RESIDENCY_WINDOW,
     MemoryArchive,
 )
 from cascade_compression.cascade.protocol import Signal
@@ -45,16 +46,15 @@ def bridge():
 def set_residency(archive, seconds, capacity=None):
     """Pin the archive's measured residency without waiting for real time.
 
-    Fills the formation window with evenly spaced marks so the estimate is a
-    real measurement of a real interval, exactly as it is in production.
+    Seeds the evicted-lifetime window with the minimum number of samples, all
+    of one length, so the median is that length exactly as it would be if
+    ``capacity / seconds`` memories had really been turning over.
     """
     if capacity is not None:
         archive._max_capacity = capacity
-    rate = archive._max_capacity / seconds
-    archive._formation_marks.clear()
-    start = 1_000.0
-    for index in range(_FORMATION_WINDOW):
-        archive._formation_marks.append(start + index / rate)
+    archive._lifetime_samples.clear()
+    for _ in range(_RESIDENCY_MIN_SAMPLES):
+        archive._lifetime_samples.append(float(seconds))
 
 
 def age_queue(bridge, seconds):
@@ -69,37 +69,101 @@ def age_queue(bridge, seconds):
 
 
 class TestResidencyMeasurement:
-    def test_unknown_rate_reports_no_measurement(self):
+    def test_unknown_turnover_reports_no_measurement(self):
         archive = MemoryArchive(max_capacity=10_000)
-        # Nothing has formed yet: callers must read this as "unknown", which
-        # is what keeps admission open instead of shedding everything.
+        # No eviction has been observed yet: callers must read this as
+        # "unknown", which is what keeps admission open instead of shedding
+        # everything.
         assert archive.residency_seconds() == 0.0
 
-    def test_a_handful_of_fast_formations_is_not_a_measurement(self):
+    def test_a_handful_of_evictions_is_not_a_measurement(self):
         archive = MemoryArchive(max_capacity=10_000)
-        # The seed-skew trap: two formations 1 ms apart would imply a 1,000/s
-        # rate and a 10 s residency, and shed almost everything. The rate must
-        # stay unknown until the window can carry an interval.
+        # Three evictions say nothing dependable about turnover, and reading
+        # them as the archive's lifetime would shed on a coincidence.
         for _ in range(3):
-            archive._note_formation_unlocked()
+            archive._lifetime_samples.append(2.0)
         assert archive.residency_seconds() == 0.0
 
-    def test_residency_is_capacity_over_measured_rate(self):
+    def test_residency_is_the_observed_lifetime(self):
         archive = MemoryArchive(max_capacity=10_000)
-        set_residency(archive, 20.0)
-        assert archive.residency_seconds() == pytest.approx(20.0, rel=1e-3)
+        set_residency(archive, 175.0)
+        assert archive.residency_seconds() == pytest.approx(175.0, rel=1e-3)
 
-    def test_formation_tracks_a_rate(self):
-        archive = MemoryArchive(max_capacity=1_000)
-        for index in range(80):
-            archive.store(make_signal(signal_type=f"t{index}"), classification="")
-        assert archive._formation_rate_unlocked() > 0.0
-        assert archive.residency_seconds() > 0.0
+    def test_the_estimate_is_a_median_not_a_mean(self):
+        archive = MemoryArchive(max_capacity=10_000)
+        set_residency(archive, 100.0)
+        # A long-lived survivor restored from a previous process must not drag
+        # the bound out to a day and admit work that cannot be applied.
+        archive._lifetime_samples[-1] = 86_400.0
+        assert archive.residency_seconds() == pytest.approx(100.0)
 
-    def test_stats_reports_residency(self):
+    def test_a_formation_burst_does_not_move_the_measurement(self):
+        archive = MemoryArchive(max_capacity=10_000)
+        set_residency(archive, 175.0)
+        before = archive.residency_seconds()
+        # This is the production failure the rate estimate had: formation
+        # arrives in bursts (+262 then +2,015 within 4 s on cascade-aap), and
+        # capacity/rate swung from 4 s to 1,091 s on exactly that pattern.
+        # Arrivals bunching up says nothing about how long a memory survives.
+        for index in range(2_000):
+            archive.store(make_signal(signal_type=f"burst{index}"), classification="")
+        assert archive.residency_seconds() == pytest.approx(before)
+
+    def test_an_eviction_reports_the_lifetime_it_observed(self):
+        archive = MemoryArchive(max_capacity=10)
+        memory = archive.store(make_signal(), classification="")
+        # Both spellings occur across a state restore and a federation import.
+        memory.formed_at = (
+            datetime.now(timezone.utc) - timedelta(seconds=90)
+        ).isoformat().replace("+00:00", "Z")
+
+        archive._note_eviction_lifetimes_unlocked([memory])
+
+        assert archive._lifetime_samples[-1] == pytest.approx(90.0, abs=2.0)
+
+    def test_an_unreadable_formation_time_is_not_a_sample(self):
+        archive = MemoryArchive(max_capacity=10)
+        memory = archive.store(make_signal(), classification="")
+        memory.formed_at = "not-a-timestamp"
+
+        archive._note_eviction_lifetimes_unlocked([memory])
+
+        # A guessed sample would move the admission bound without evidence.
+        assert len(archive._lifetime_samples) == 0
+
+    def test_a_large_eviction_batch_is_sampled_not_parsed_whole(self):
+        archive = MemoryArchive(max_capacity=10_000)
+        memories = [
+            archive.store(make_signal(signal_type=f"batch{index}"), classification="")
+            for index in range(600)
+        ]
+        for memory in memories:
+            memory.formed_at = (
+                datetime.now(timezone.utc) - timedelta(seconds=60)
+            ).isoformat()
+
+        archive._note_eviction_lifetimes_unlocked(memories)
+
+        # The window keeps 256 samples either way, and every victim in the
+        # batch died at the same moment, so the slice is representative.
+        assert len(archive._lifetime_samples) == _RESIDENCY_WINDOW
+        assert archive.residency_seconds() == pytest.approx(60.0, abs=2.0)
+
+    def test_capacity_eviction_feeds_the_measurement(self):
+        archive = MemoryArchive(max_capacity=4)
+        for index in range(12):
+            archive.store(make_signal(signal_type=f"evict{index}"), classification="")
+        assert archive._evictions_total >= 1
+        assert len(archive._lifetime_samples) == archive._evictions_total
+
+    def test_stats_reports_residency_and_its_sample_count(self):
         archive = MemoryArchive(max_capacity=1_000)
         set_residency(archive, 100.0, capacity=1_000)
-        assert archive.stats()["residency_seconds"] == pytest.approx(100.0, rel=1e-3)
+        stats = archive.stats()
+        assert stats["residency_seconds"] == pytest.approx(100.0, rel=1e-3)
+        # An operator must be able to tell a measured residency from a
+        # fail-open 0.0.
+        assert stats["residency_samples"] == _RESIDENCY_MIN_SAMPLES
 
 
 class TestAdmissionBound:
@@ -155,9 +219,9 @@ class TestAdmissionBound:
         assert len(bridge._llm_buffer) == 2
         assert bridge._llm_shed_target_expired == 0
 
-    def test_fails_open_before_the_rate_is_known(self, bridge):
+    def test_fails_open_before_turnover_is_known(self, bridge):
         # A restart, an idle instance, or a fresh archive has no measurement.
-        bridge.memory_archive._formation_marks.clear()
+        bridge.memory_archive._lifetime_samples.clear()
         bridge._enqueue_llm_signals([make_signal()])
         age_queue(bridge, 10_000.0)
 
@@ -298,3 +362,19 @@ class TestCountersResumeAcrossRestart:
             assert second._llm_dropped_dead_target_predispatch == 33
         finally:
             second.close()
+
+
+class TestTheDoorsAreObservable:
+    def test_both_doors_are_reported_in_stats(self, bridge):
+        bridge._llm_shed_target_expired = 3
+        bridge._llm_shed_target_expired_by_severity["medium"] = 3
+        bridge._llm_dropped_dead_target_predispatch = 9
+
+        stats = bridge.get_stats()
+
+        # The roll that shipped these counters could only be read by scraping
+        # throttled log lines. A door absent from the operator surface cannot
+        # be held to account, and its loss reads as mysterious.
+        assert stats["llm_shed_target_expired"] == 3
+        assert stats["llm_shed_target_expired_by_severity"] == {"medium": 3}
+        assert stats["llm_dropped_dead_target_predispatch"] == 9
