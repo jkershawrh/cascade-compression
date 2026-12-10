@@ -19,6 +19,7 @@ eviction could not be recorded.
 """
 
 import json
+import logging
 import math
 from datetime import datetime, timedelta, timezone
 
@@ -26,7 +27,11 @@ import pytest
 
 from cascade_compression.bridge import CascadeBridge
 from cascade_compression.cascade.memory import MemoryArchive
-from cascade_compression.cascade.memory_intelligence import DecayConfig
+from cascade_compression.cascade.memory_intelligence import (
+    DecayConfig,
+    MemoryIntelligence,
+)
+from cascade_compression.domain_plugins import load_domain_plugin
 from tests.helpers import make_signal
 
 HALF_LIFE = 300.0
@@ -305,6 +310,191 @@ class TestPerTypeRates:
         archive.expire_stale(1.0)  # one hour = twelve 300 s half-lives
 
         assert memory.strength == pytest.approx(2 ** -12, rel=1e-9)
+
+
+class TestDeclaredClassBudgets:
+    """A pack's ``decay`` block must reach the archive, or say it did not.
+
+    Measured on cascade-aap (2026-12-10): the AAP pack declared a 720 h budget
+    for ``real_incident`` and the archive applied 300 s, because the pack keyed
+    by classification and the consumer read only ``decay_overrides`` keyed by
+    signal type. Nothing failed and nothing logged; the policy was simply
+    unreadable. These tests pin the consumption, the precedence, and the two
+    loud refusals that keep the next schema mismatch from being silent.
+    """
+
+    AAP_CLASSES = {
+        "routine_noise": 12.0,
+        "known_pattern": 48.0,
+        "needs_attention": 168.0,
+        "real_incident": 720.0,
+    }
+
+    def archive_for(self, domain):
+        intelligence = MemoryIntelligence()
+        plugin = load_domain_plugin(domain)
+        intelligence.register_domain(domain, plugin.memory_config)
+        archive = MemoryArchive(decay_half_life_seconds=HALF_LIFE)
+        archive.set_decay_config(intelligence.decay_config)
+        return archive
+
+    @pytest.mark.parametrize("domain", ["aap", "robotic"])
+    def test_a_class_budget_is_read_as_a_half_life(self, domain):
+        config = load_domain_plugin(domain)
+        intelligence = MemoryIntelligence()
+        intelligence.register_domain(domain, config.memory_config)
+
+        for classification, hours in self.AAP_CLASSES.items():
+            assert intelligence.decay_config.classification_rate_for(
+                classification) == pytest.approx(
+                    math.log(2.0) / hours, rel=1e-12)
+
+    def test_the_declared_budget_reaches_the_archive(self):
+        """The pass, not just the config object, must honour the class."""
+        archive = self.archive_for("aap")
+        incident = archive.store(make_signal(content={"m": "incident"}),
+                                 classification="real_incident")
+        noise = archive.store(make_signal(content={"m": "noise"}),
+                              classification="routine_noise")
+        incident.strength = noise.strength = 1.0
+
+        archive.expire_stale(1.0)  # one hour
+
+        assert incident.strength == pytest.approx(2 ** (-1.0 / 720.0), rel=1e-9)
+        assert noise.strength == pytest.approx(2 ** (-1.0 / 12.0), rel=1e-9)
+        # The gap the bug collapsed: 60x between the two declared classes.
+        assert incident.strength > noise.strength
+
+    def test_noise_is_retired_while_the_incident_survives(self):
+        """Capacity still bounds noise; attention is what outlives it."""
+        archive = self.archive_for("aap")
+        incident = archive.store(make_signal(content={"m": "incident"}),
+                                 classification="real_incident")
+        noise = archive.store(make_signal(severity="info", content={"m": "noise"}),
+                              classification="routine_noise")
+        formed = incident.strength
+        archive.drain_events()
+
+        # 24 h: routine_noise (0.1) passes through two half-lives to 0.025.
+        result = archive.expire_stale(24.0)
+
+        assert archive.get(noise.memory_id) is None
+        assert archive.get(incident.memory_id) is incident
+        assert incident.strength == pytest.approx(formed * 2 ** (-24.0 / 720.0), rel=1e-9)
+        assert result["evicted"] == 1
+
+    def test_an_unclassified_memory_keeps_the_archive_policy(self):
+        """"Not yet classified" is not a statement about importance.
+
+        Classification lands only after the model answers, and in production
+        the unclassified layer is ~99.6 % of the archive. It must stay on the
+        archive-wide clock rather than inherit some class by accident.
+        """
+        archive = self.archive_for("aap")
+        blank = archive.store(make_signal(content={"m": "blank"}))
+        marker = archive.store(make_signal(content={"m": "marker"}),
+                               classification="x")
+        unknown = archive.store(make_signal(content={"m": "unknown"}),
+                                classification="never_heard_of")
+        for memory in (blank, marker, unknown):
+            memory.strength = 1.0
+
+        archive.expire_stale(half_life_hours())
+
+        for memory in (blank, marker, unknown):
+            assert memory.strength == pytest.approx(0.5, rel=1e-9)
+
+    def test_a_signal_type_override_still_outranks_the_class(self):
+        """k8s and macos declare types; their behaviour must not move."""
+        intelligence = MemoryIntelligence()
+        intelligence.register_domain("kubernetes",
+                                    load_domain_plugin("kubernetes").memory_config)
+        intelligence.decay_config.set_classification_rate("real_incident", 0.0)
+
+        archive = MemoryArchive(decay_half_life_seconds=HALF_LIFE)
+        archive.set_decay_config(intelligence.decay_config)
+        typed = archive.store(make_signal(signal_type="node_notready",
+                                         content={"m": "typed"}),
+                              classification="real_incident")
+        typed.strength = 1.0
+
+        archive.expire_stale(half_life_hours())
+
+        declared = load_domain_plugin("kubernetes").memory_config[
+            "decay_overrides"]["node_notready"]
+        assert typed.strength == pytest.approx(
+            math.exp(-declared * half_life_hours()), rel=1e-9)
+
+    def test_reclassifying_moves_the_memory_to_its_new_budget(self):
+        archive = self.archive_for("aap")
+        memory = archive.store(make_signal(content={"m": "escalated"}),
+                               classification="routine_noise")
+        memory.strength = 1.0
+
+        archive.expire_stale(1.0)
+        as_noise = memory.strength
+
+        memory.classification = "real_incident"
+        memory.strength = 1.0
+        archive.expire_stale(1.0)
+
+        assert memory.strength > as_noise
+
+    def test_decay_all_typed_honours_the_class_budget_too(self):
+        archive = self.archive_for("aap")
+        incident = archive.store(make_signal(content={"m": "i"}),
+                                 classification="real_incident")
+        noise = archive.store(make_signal(content={"m": "n"}),
+                              classification="routine_noise")
+        incident.strength = noise.strength = 1.0
+
+        archive.decay_all_typed(hours_elapsed=12.0)
+
+        assert noise.strength == pytest.approx(0.5, rel=1e-9)
+        assert incident.strength == pytest.approx(2 ** (-12.0 / 720.0), rel=1e-9)
+
+    def test_a_budget_without_a_half_life_is_refused_out_loud(self, caplog):
+        intelligence = MemoryIntelligence()
+        with caplog.at_level(logging.WARNING,
+                             logger="cascade_compression.cascade.memory_intelligence"):
+            intelligence.register_domain("broken", {"decay": {
+                "real_incident": {"min_strength": 0.2}}})
+
+        assert intelligence.decay_config.classification_rate_for(
+            "real_incident") is None
+        assert "half_life_hours" in caplog.text
+
+    @pytest.mark.parametrize("budget", [
+        {"half_life_hours": 0}, {"half_life_hours": -1},
+        {"half_life_hours": float("nan")}, {"half_life_hours": "12h"},
+        "not-a-mapping",
+    ])
+    def test_an_unusable_budget_degrades_instead_of_crashing(self, budget, caplog):
+        """A stale pack must not fence the service at start-up."""
+        intelligence = MemoryIntelligence()
+        with caplog.at_level(logging.WARNING,
+                             logger="cascade_compression.cascade.memory_intelligence"):
+            intelligence.register_domain("stale", {"decay": {
+                "real_incident": budget}})
+
+        assert intelligence.decay_config.classification_rate_for(
+            "real_incident") is None
+        assert caplog.text
+
+    def test_an_unapplied_min_strength_is_named_not_ignored(self, caplog):
+        """The next field in the same block must not go silently inert."""
+        intelligence = MemoryIntelligence()
+        with caplog.at_level(logging.WARNING,
+                             logger="cascade_compression.cascade.memory_intelligence"):
+            intelligence.register_domain("aap", {
+                "decay": {"real_incident": {
+                    "half_life_hours": 720, "min_strength": 0.2}}})
+
+        # The half-life still lands; only the threshold is unapplied.
+        assert intelligence.decay_config.classification_rate_for(
+            "real_incident") == pytest.approx(math.log(2.0) / 720.0)
+        assert "min_strength" in caplog.text
+        assert "does not apply" in caplog.text
 
 
 class TestObservability:

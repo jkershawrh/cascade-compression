@@ -7,6 +7,8 @@ extractors, rules, and overrides via register_domain().
 
 from __future__ import annotations
 
+import logging
+import math
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -14,6 +16,8 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .memory import Memory, MemoryArchive
 from .protocol import Signal
+
+log = logging.getLogger(__name__)
 
 SEVERITY_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
@@ -218,11 +222,31 @@ class SeverityTracker:
 
 
 class DecayConfig:
-    """Per-type memory decay rates."""
+    """Per-type and per-classification memory decay rates.
+
+    Domain packs describe decay in whichever dimension they can actually
+    observe, and both shapes reach this object:
+
+    * ``decay_overrides`` -- keyed by signal type, a rate per hour. A pack
+      that enumerates its own event kinds uses this (``node_healthy``,
+      ``event_deprecatedannotation``).
+    * ``decay`` -- keyed by classification (``routine_noise`` ..
+      ``real_incident``), declared as a ``half_life_hours`` budget. A pack
+      that reasons about how important a memory is uses this.
+
+    Precedence is signal type, then classification, then the caller's
+    default. A type override describes one kind of event and is therefore
+    more specific than the class that event landed in.
+
+    A classification budget was previously unreadable here, so a pack that
+    declared one decayed at the archive-wide half-life instead -- for the
+    AAP pack that was 300 s against a declared 720 h for ``real_incident``.
+    """
 
     def __init__(self, default_rate: float = 0.01):
         self._default = default_rate
         self._overrides: Dict[str, float] = {}
+        self._class_rates: Dict[str, float] = {}
 
     def set_rate(self, signal_type: str, rate: float) -> None:
         self._overrides[signal_type] = rate
@@ -238,6 +262,58 @@ class DecayConfig:
 
     def rate_for(self, signal_type: str) -> float:
         return self._overrides.get(signal_type, self._default)
+
+    def set_classification_rate(self, classification: str, rate: float) -> None:
+        """Set the per-hour rate for every memory in this class."""
+        self._class_rates[classification] = rate
+
+    def set_classification_half_life(self, classification: str,
+                                     half_life_hours: float) -> None:
+        """Declare a class budget as a half-life, which is how packs state it.
+
+        Strength decays as ``exp(-rate * hours)``, so a half-life of ``h``
+        hours is a rate of ``ln2 / h``. Storing the rate keeps one arithmetic
+        path for both key spaces.
+        """
+        hours = float(half_life_hours)
+        if not math.isfinite(hours) or hours <= 0.0:
+            raise ValueError(
+                "decay half_life_hours must be a positive finite number, "
+                f"got {half_life_hours!r}")
+        self._class_rates[classification] = math.log(2.0) / hours
+
+    def has_classification_rate(self, classification: str) -> bool:
+        """Whether this class declared a rate.
+
+        The empty string is the archive's "not yet classified" sentinel, and
+        it never matches a declared class -- no pack should be able to claim
+        the unclassified layer by naming ``""``.
+        """
+        if not isinstance(classification, str) or not classification:
+            return False
+        return classification in self._class_rates
+
+    def classification_rate_for(self, classification: str) -> Optional[float]:
+        """The declared rate for a class, or None when it declared none.
+
+        ``None`` rather than the default, because the caller distinguishes
+        "the pack has an opinion" from "nobody has an opinion" and falls back
+        to the archive's own retention policy in the second case. An
+        unclassified memory (``""``) never matches a declared class.
+        """
+        if not self.has_classification_rate(classification):
+            return None
+        return self._class_rates[classification]
+
+    def rate_for_memory(self, classification: str,
+                        signal_type: str) -> float:
+        """Resolve one memory's rate: type override, class rate, default."""
+        if signal_type in self._overrides:
+            return self._overrides[signal_type]
+        class_rate = self.classification_rate_for(classification)
+        if class_rate is not None:
+            return class_rate
+        return self._default
 
 
 class CoOccurrenceTracker:
@@ -341,8 +417,48 @@ class MemoryIntelligence:
         for signal_type, rate in config.get("decay_overrides", {}).items():
             self.decay_config.set_rate(signal_type, rate)
 
+        for classification, budget in config.get("decay", {}).items():
+            self._register_class_budget(classification, budget)
+
         for signal_type, interval in config.get("expected_signals", []):
             self.absence_detector.expect(signal_type, interval)
+
+    def _register_class_budget(self, classification: str, budget: Any) -> None:
+        """Admit a pack's ``decay`` block, or say loudly why it did not land.
+
+        A pack that declares a budget the engine cannot honour is worse than
+        one that declares none: it reads as policy in review while the archive
+        silently applies its own. Every rejection here is a warning rather
+        than an exception, so a stale pack degrades to the archive default
+        instead of refusing to start.
+        """
+        if not isinstance(budget, dict):
+            log.warning(
+                "domain decay budget for %r is not a mapping (%r); ignoring",
+                classification, budget)
+            return
+        hours = budget.get("half_life_hours")
+        if hours is None:
+            log.warning(
+                "domain decay budget for %r declares no half_life_hours; ignoring",
+                classification)
+            return
+        try:
+            self.decay_config.set_classification_half_life(classification, hours)
+        except (TypeError, ValueError) as exc:
+            log.warning(
+                "domain decay budget for %r is unusable (half_life_hours=%r: %s); "
+                "ignoring", classification, hours, exc)
+            return
+        if "min_strength" in budget:
+            # Per-class eviction thresholds are a change to the pass itself
+            # (and to consolidation), not to the rate table. Saying so keeps
+            # the field from becoming a second silently inert declaration.
+            log.warning(
+                "domain decay budget for %r declares min_strength=%r, which "
+                "this engine does not apply; the archive-wide eviction "
+                "threshold governs retirement",
+                classification, budget.get("min_strength"))
 
     def add_entity_mapping(self, extractor_a: Callable, extractor_b: Callable) -> None:
         self._entity_mappings.append((extractor_a, extractor_b))

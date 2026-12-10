@@ -696,11 +696,20 @@ class MemoryArchive:
                 memory.strength = max(memory.strength, 0.0)
 
     def decay_all_typed(self, hours_elapsed: float) -> None:
+        """Decay with the config's own fallback, unlike a scheduled pass.
+
+        This is the manual path (tests, callers that own the policy). It falls
+        back to ``DecayConfig``'s default rate, while ``expire_stale`` falls
+        back to the archive half-life, because a scheduled pass must not
+        inherit 0.01/h. Both paths resolve type override and class budget
+        identically; only the last resort differs.
+        """
         if not self._decay_config:
             return
         with self._lock:
             for memory in self._memories.values():
-                rate = self._decay_config.rate_for(memory.signal.signal_type)
+                rate = self._decay_config.rate_for_memory(
+                    memory.classification, memory.signal.signal_type)
                 memory.strength *= math.exp(-rate * hours_elapsed)
                 memory.strength = max(memory.strength, 0.0)
 
@@ -725,16 +734,29 @@ class MemoryArchive:
     def decay_rate_per_hour(self) -> float:
         return self._decay_rate_per_hour
 
-    def _decay_rate_for(self, signal_type: str) -> float:
-        """Per-type override if one was configured, else the archive half-life.
+    def _decay_rate_for(self, memory: "Memory") -> float:
+        """Per-type override, then declared class budget, then the half-life.
 
         ``decay_all_typed`` uses the DecayConfig default of 0.01/h, which no
         retention target can satisfy. A scheduled pass must not inherit it, so
-        only an explicit per-type rate outranks the half-life.
+        only an explicit per-type rate or a classification budget the pack
+        actually declared outranks the half-life.
+
+        Resolution is by the memory's *current* classification, so a memory
+        reclassified on a later pass moves to its new class's budget. An
+        unclassified memory (``""``) has no class and keeps the archive-wide
+        policy, because "not yet classified" is not a statement about
+        importance.
         """
-        if (self._decay_config is not None
-                and self._decay_config.has_override(signal_type)):
+        if self._decay_config is None:
+            return self._decay_rate_per_hour
+        signal_type = memory.signal.signal_type
+        if self._decay_config.has_override(signal_type):
             return self._decay_config.rate_for(signal_type)
+        class_rate = self._decay_config.classification_rate_for(
+            memory.classification)
+        if class_rate is not None:
+            return class_rate
         return self._decay_rate_per_hour
 
     @_archive_locked
@@ -783,7 +805,7 @@ class MemoryArchive:
             return result
 
         for memory in self._memories.values():
-            rate = self._decay_rate_for(memory.signal.signal_type)
+            rate = self._decay_rate_for(memory)
             memory.strength = max(memory.strength * math.exp(-rate * hours), 0.0)
         result["decayed"] = len(self._memories)
 
@@ -911,7 +933,8 @@ class MemoryArchive:
                 strength = min(strength + strength_boost, 1.0)
             elif fresh_id in suppressed_ids:
                 if effective_config:
-                    rate = effective_config.rate_for(memory.signal.signal_type)
+                    rate = effective_config.rate_for_memory(
+                        memory.classification, memory.signal.signal_type)
                     penalty = min(rate * 10, 0.5)
                 else:
                     penalty = strength_decay
