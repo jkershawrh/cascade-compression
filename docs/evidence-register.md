@@ -99,6 +99,44 @@ release: nothing signs this digest, and the package version string still reads
 `cascade-knowledge` remains on `85704c97…` and is outside the current window,
 which is `20261120T212740Z`.
 
+### Correction: the AAP decay budget is now applied, and throughput is unchanged (2026-12-10)
+
+The `aap` instance runs `cascade-oss-acd5367`, an in-cluster build from the same
+public repository at commit `acd536705f839be25132db38fa13d6a3c08b0d6c`
+(`sha256:b5dafe8f…`), rolled at 2026-12-10T21:29:23Z and available 21:29:45Z with
+zero restarts. As with the earlier rebuild, this attributes behaviour to a
+**commit**: nothing signs the digest and the package version string is unchanged.
+The observation window opens at that roll.
+
+That commit changes which decay rate the archive applies. The `aap` domain pack
+had declared a per-class budget (12 / 48 / 168 / 720 h) but no code path consumed
+it, so every class decayed at the archive half-life. The pack's block is now read
+at `register_domain`, and the archive resolves a rate per memory as signal-type
+override, then declared classification rate, then archive half-life.
+
+Measured on the running pod:
+
+- Over 303 s (21:33:01Z→21:38:02Z) strength ratios match the declared budgets:
+  `real_incident` 0.9999 for 720 h (expected 0.99992) and `needs_attention`
+  0.9995 for 168 h (expected 0.99965). The same measurement under the previous
+  code read ≈0.50.
+- `decay_evictions_total` is frozen at 162,028 across 21:29:45Z→21:38:16Z; it had
+  been rising at ≈13/s before the roll. `avg_strength` moved 0.0728 → 0.1122 in
+  that interval.
+- All four declared budgets report their `min_strength` as not applied in the
+  startup log, which the previous code could not print.
+
+**Limit.** This is a policy-uptake and decay-path result only. It is not a
+throughput result: measured over 125.9 s (21:30:15Z→21:32:21Z) the instance
+enqueued 81.10/s, dropped 118.99/s, dispatched 0.119/s and classified 0.159/s,
+and residency (255.2 s at 21:38:16Z) remains shorter than the oldest queued
+signal (510.1 s), so items still age past retention before dispatch. Two archive
+labels, `auth_failure` and `network_failure`, match no declared class and continue
+to decay at the archive half-life. The roll also cost a booked loss: the last
+snapshot preceded termination by up to ~38 s (21:28:56.163Z vs 21:29:23Z), so the
+restored archive holds 24,825 of 25,000 entries, the spool was intact at 25,552
+rows, and no classification was lost.
+
 ## What the historical evidence supports
 
 | Evidence | Bounded observation | Limit |
@@ -112,3 +150,4 @@ which is `20261120T212740Z`.
 | Engine and governance | Source, schemas and focused tests exercise named mechanisms. Historical pilot observations include shadow rechecks and witnessed authority changes. | A passing check covers the tested revision and behavior. Staging health requires the complete candidate-bound run. [Staging evidence](staging-evidence.md) |
 | Historical routing benchmark | The router can consume the sanitized benchmark-shaped corpus in `config/corpora.json` and `data/benchmark_matrix.json`. | Historical context. |
 | TCO scenarios | The calculator uses `data/hardware_profiles.json`, `data/model_profiles.json`, `data/workload_profiles.json` and request assumptions. | Synthetic scenarios. Realized savings require observed costs and a matched baseline. |
+| Declared decay budgets | On `aap`, archives apply the pack's four declared class budgets: measured ratios 0.9999 at 720 h and 0.9995 at 168 h over 303 s, with decay evictions frozen at 162,028 across a nine-minute window. | One instance, one nine-minute window, attributed to a commit rather than a release. Throughput, retention and dispatch were unaffected. |
