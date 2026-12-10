@@ -247,10 +247,16 @@ def replay():
             "dangerous_misses_measured": stats["fn_status"] == "measured",
             "ai_work_complete": llm_complete,
             "routes": route_ledger,
+            # A completed check is unambiguous evidence: it both reached the
+            # model and returned. Scheduled/dispatched counts are telemetry
+            # (surfaced in /stats) and are deliberately not used here, because
+            # they run ahead of the call and of buffer eviction.
             "shadow_sampled_suppressions": stats["shadow_checks"],
             "total_suppressions": sum(
                 route["signal_count"] for route in route_ledger
-                if route["route"] in {"suppressed", "classified_without_ai"}
+                if route["route"] in {
+                    "suppressed", "deduplicated", "excluded",
+                    "classified_without_ai"}
             ),
         }
         Path(args.export_route_ledger).write_text(

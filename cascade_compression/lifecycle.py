@@ -148,10 +148,13 @@ class LifecycleControls:
             self._state_healthy = False
         for kind in list(self._activated_types):
             self._deactivate_agent(kind)
-        for kind, contexts in self._activated_contexts.items():
+        # Delete the key rather than clear the set in place: a lingering empty
+        # key keeps `_activated_contexts` truthy, so a registry that has been
+        # fenced still reads as "there are suppressors".
+        for kind, contexts in list(self._activated_contexts.items()):
             for context in list(contexts):
                 self._contextual_suppressor.remove_noise_context(kind, context)
-            contexts.clear()
+            del self._activated_contexts[kind]
         self._context_activation_timestamps.clear()
         for metrics in self._agent_metrics.values():
             if metrics.tier in {'nano','micro','macro','pending_approval'}:

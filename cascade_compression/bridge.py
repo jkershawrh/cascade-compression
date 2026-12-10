@@ -536,6 +536,34 @@ class CascadeBridge(LifecycleControls):
         self._shadow_running = False
         self._shadow_checks = 0
         self._shadow_demotions = 0
+        # A shadow check is an extra model call, so its cost must be bounded
+        # independently of arrival rate. At the measured drain for this
+        # deployment (~0.5 calls/s with eight slots in flight) an uncapped 5%
+        # sample of repeat-collapse volume would ask for more inference than
+        # classification itself, and retention is already the binding
+        # constraint. The ceiling is a measured budget, not a preference:
+        # env may only lower it.
+        try:
+            _shadow_ceiling = float(os.getenv("CASCADE_SHADOW_MAX_PER_MINUTE", "3"))
+        except (TypeError, ValueError):
+            _shadow_ceiling = 3.0
+        if not math.isfinite(_shadow_ceiling) or _shadow_ceiling < 0:
+            _shadow_ceiling = 3.0
+        if 0 < _shadow_ceiling < 1:
+            # Integer admission cannot express a sub-per-minute budget, and
+            # flooring it would silently turn shadow validation off. Take the
+            # smallest real budget instead; 0 remains explicit "disabled".
+            _shadow_ceiling = 1.0
+        self._shadow_max_per_minute = min(3.0, _shadow_ceiling)
+        # A continuously refilled allowance, not a window that resets: a reset
+        # races a still-running shadow batch and lets one minute admit twice.
+        self._shadow_tokens = self._shadow_max_per_minute
+        self._shadow_refill_at = time.monotonic()
+        self._shadow_scheduled = 0
+        self._shadow_dispatched = 0
+        self._shadow_failed = 0
+        self._shadow_buffer_evicted = 0
+        self._shadow_rate_limited = 0
 
         self._activation_ttl_hours = float(os.getenv("CASCADE_ACTIVATION_TTL_HOURS", "72"))
         self._qualification_ttl_hours = float(os.getenv('CASCADE_QUALIFICATION_TTL_HOURS','72'))
@@ -1002,8 +1030,13 @@ class CascadeBridge(LifecycleControls):
 
         self.corpus_analyzer.observe(cascade_signals)
 
-        has_suppressors = self._activated_types or self._activated_contexts
-        if has_suppressors and self._shadow_sample_rate > 0 and self._llm_url:
+        # Shadow validation samples removals, so it must not be gated on the
+        # activation registry. Under the shipped `qualified_repeat_update`
+        # profile compression is repeat collapse, which never activates an
+        # agent; requiring a suppressor here made coverage structurally zero
+        # on a healthy instance. `_queue_shadow_samples` decides what is worth
+        # re-checking and is profile-aware.
+        if self._shadow_sample_rate > 0 and self._llm_url:
             self._queue_shadow_samples(cascade_result, cascade_signals)
 
         if self.suppression_archive is not None:
@@ -1106,8 +1139,12 @@ class CascadeBridge(LifecycleControls):
         self._dispatch_llm_batches()
 
         if self._shadow_buffer and not self._shadow_running and self._llm_url:
-            batch = list(self._shadow_buffer[:20])
-            self._shadow_buffer = self._shadow_buffer[20:]
+            # Drain at the admission rate. A batch larger than the per-minute
+            # budget would hold `_shadow_running` for minutes and serialise the
+            # sample behind itself while the buffer keeps growing.
+            take = max(1, int(self._shadow_max_per_minute))
+            batch = list(self._shadow_buffer[:take])
+            self._shadow_buffer = self._shadow_buffer[take:]
             threading.Thread(target=self._run_shadow_llm, args=(batch,), daemon=True).start()
 
         now = time.monotonic()
@@ -2660,17 +2697,34 @@ class CascadeBridge(LifecycleControls):
             self._dispatch_llm_batches()
 
     def _queue_shadow_samples(self, cascade_result, cascade_signals):
-        """Sample suppressed signals from activated agents for LLM re-check.
+        """Sample the removals this instance actually acted on for re-check.
 
-        Covers both type-level and contextual suppressions.
+        Shadow validation asks one question: the pipeline decided a signal was
+        safe to discard, and an independent model disagrees. Every accepted
+        removal makes that claim, not only a learned suppressor that has been
+        granted authority -- and under the shipped `qualified_repeat_update`
+        profile almost every removal is a verified repeat, which never
+        populates the activation registry.
+
+        `cascade_result.decisions` holds only decisions the pipeline accepted
+        (unqualified removals are dropped before they are appended), so
+        presence there is the act-on evidence. Learned suppress/drop keep the
+        registry check because that registry is what grants them authority;
+        dedupe needs none, because the profile's own admission gate has
+        already certified the identity.
         """
+        if self._shadow_sample_rate <= 0:
+            return
         signal_map = {s.signal_id: s for s in cascade_signals}
         candidates = []
         for d in cascade_result.decisions:
-            if d.outcome.value not in ("suppress", "drop"):
-                continue
             sig = signal_map.get(d.signal_id)
-            if not sig:
+            if sig is None:
+                continue
+            if d.outcome.value == "dedupe":
+                candidates.append(sig)
+                continue
+            if d.outcome.value not in ("suppress", "drop"):
                 continue
             if sig.signal_type in self._activated_types:
                 candidates.append(sig)
@@ -2679,11 +2733,16 @@ class CascadeBridge(LifecycleControls):
                 if ctx in self._activated_contexts[sig.signal_type]:
                     candidates.append(sig)
 
-        if not candidates or self._shadow_sample_rate <= 0:
+        if not candidates:
             return
 
         sample_size = max(1, int(len(candidates) * self._shadow_sample_rate))
         sample = random.sample(candidates, min(sample_size, len(candidates)))
+        admitted = self._shadow_admit(len(sample))
+        if admitted <= 0:
+            return
+        sample = sample[:admitted]
+        self._shadow_scheduled += len(sample)
         for sig in sample:
             self._shadow_buffer.append({
                 "signal_type": sig.signal_type,
@@ -2694,8 +2753,33 @@ class CascadeBridge(LifecycleControls):
                 "labels": dict(sig.labels or {}),
                 "content": sig.content,
             })
-        if len(self._shadow_buffer) > self._shadow_max_buffer:
+        overflow = len(self._shadow_buffer) - self._shadow_max_buffer
+        if overflow > 0:
+            self._shadow_buffer_evicted += overflow
             self._shadow_buffer = self._shadow_buffer[-self._shadow_max_buffer:]
+
+    def _shadow_admit(self, requested):
+        """Take up to `requested` checks from a continuously refilled budget.
+
+        Refilling at `max_per_minute / 60` per second and capping the balance
+        at one minute's worth bounds both the long-run rate and the burst,
+        without a window boundary that can be crossed while a batch is still
+        in flight.
+        """
+        if requested <= 0 or self._shadow_max_per_minute <= 0:
+            return 0
+        now = time.monotonic()
+        elapsed = max(0.0, now - self._shadow_refill_at)
+        self._shadow_refill_at = now
+        self._shadow_tokens = min(
+            self._shadow_max_per_minute,
+            self._shadow_tokens
+            + elapsed * (self._shadow_max_per_minute / 60.0))
+        take = min(requested, int(self._shadow_tokens))
+        if take < requested:
+            self._shadow_rate_limited += requested - take
+        self._shadow_tokens -= take
+        return take
 
     def _run_shadow_llm(self, signals):
         """Re-classify suppressed signals via independent model.
@@ -2712,6 +2796,7 @@ class CascadeBridge(LifecycleControls):
             with httpx.Client(timeout=60) as client:
                 for sig in signals:
                     text = serialize_signal(sig)
+                    self._shadow_dispatched += 1
                     try:
                         ans = llm_complete(
                             client, shadow_url, shadow_key, shadow_model,
@@ -2733,10 +2818,15 @@ class CascadeBridge(LifecycleControls):
                                 "shadow_checks": self._shadow_checks,
                                 "shadow_demotions": self._shadow_demotions,
                             })
-                            ctx_key = self._contextual_suppressors[0]._context_key
+                            ctx_key = ""
+                            activated_context = (
+                                bool(self._contextual_suppressors)
+                                and sig["signal_type"] in self._activated_contexts
+                                and ns in self._activated_contexts.get(
+                                    sig["signal_type"], set()))
 
-                            if (sig["signal_type"] in self._activated_contexts
-                                    and ns in self._activated_contexts.get(sig["signal_type"], set())):
+                            if activated_context:
+                                ctx_key = self._contextual_suppressors[0]._context_key
                                 with self._contexts_lock:
                                     for s in self._contextual_suppressors: s.remove_noise_context(sig["signal_type"], ns)
                                     self._activated_contexts[sig["signal_type"]].discard(ns)
@@ -2775,20 +2865,24 @@ class CascadeBridge(LifecycleControls):
                                 )
                                 log.warning(
                                     "SHADOW: type-level FN — %s is important "
-                                    "(classified '%s'), agent demoted",
+                                    "(classified '%s')",
                                     sig["signal_type"], ans,
                                 )
+                            where = f" in {ctx_key}={ns}" if ctx_key else ""
                             self._emit_meta(
                                 "meta_shadow_demotion", "critical",
-                                f"Shadow caught FN: {sig['signal_type']} "
-                                f"in {ctx_key}={ns} classified '{ans}'",
+                                f"Shadow caught FN: {sig['signal_type']}{where} "
+                                f"classified '{ans}'",
                                 related_type=sig["signal_type"],
                                 context_value=ns,
                                 llm_classification=ans,
                             )
 
                     except Exception as e:
-                        log.debug("Shadow LLM call failed: %s", str(e)[:60])
+                        self._shadow_failed += 1
+                        log.warning(
+                            "SHADOW: LLM call failed for %s: %s",
+                            sig.get("signal_type", "?"), str(e)[:120])
         except Exception as e:
             log.warning("Shadow LLM error: %s", e)
         finally:
@@ -4203,6 +4297,15 @@ class CascadeBridge(LifecycleControls):
         stats["shadow_checks"] = self._shadow_checks
         stats["shadow_demotions"] = self._shadow_demotions
         stats["shadow_sample_rate"] = self._shadow_sample_rate
+        # A single completed-check counter cannot distinguish "never sampled"
+        # from "sampled and every call failed", which is how shadow coverage
+        # sat at zero without an alarm.
+        stats["shadow_scheduled"] = self._shadow_scheduled
+        stats["shadow_dispatched"] = self._shadow_dispatched
+        stats["shadow_failed"] = self._shadow_failed
+        stats["shadow_buffer_evicted"] = self._shadow_buffer_evicted
+        stats["shadow_rate_limited"] = self._shadow_rate_limited
+        stats["shadow_max_per_minute"] = self._shadow_max_per_minute
         stats["activation_ttl_hours"] = self._activation_ttl_hours
         stats["gcl_builtin_fails"] = self._gcl_builtin_fails
         stats["llm_dropped"] = self._llm_dropped

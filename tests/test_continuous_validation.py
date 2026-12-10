@@ -30,6 +30,9 @@ def bridge(tmp_path, monkeypatch):
     b.enabled = True
     b._llm_url = ""
     b._shadow_sample_rate = 1.0  # 100% for deterministic tests
+    # The per-minute admission ceiling bounds real deployments; hold it open
+    # here so a rate limit cannot silently reinterpret "sample everything".
+    b._shadow_max_per_minute = 1_000.0
     b.corpus_analyzer.maybe_analyze = lambda: []
     yield b
     b.close()
@@ -457,3 +460,120 @@ class TestStateRoundTrip:
         assert bridge2._llm_dropped_by_severity["medium"] == 7
         assert bridge2._llm_payloads_truncated == 3
         assert bridge2._ledger_writes_dropped == 2
+
+
+class TestShadowCoverageWire:
+    """Shadow validation follows the removals the deployed profile acts on.
+
+    Every earlier shadow test hand-built `_activated_types` and called
+    `_queue_shadow_samples` directly, so nothing covered the wire from
+    `process()` to a completed check. That is how coverage sat at zero on a
+    live instance: the gate required an activation registry that the shipped
+    `qualified_repeat_update` profile never populates, because its compression
+    is repeat collapse.
+    """
+
+    def _bridge(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CASCADE_STATE_FILE", str(tmp_path / "state.json"))
+        bridge = CascadeBridge(domain="test")
+        bridge.enabled = True
+        bridge._llm_url = "http://shadow.invalid"
+        bridge._llm_key = "test-key"
+        bridge._macro_model = "test-model"
+        bridge._shadow_sample_rate = 1.0
+        bridge._shadow_max_per_minute = 100.0
+        bridge.corpus_analyzer.maybe_analyze = lambda: []
+        monkeypatch.setattr(
+            bridge, "_classification_dispatch_enabled", lambda: False)
+        return bridge
+
+    @staticmethod
+    def _drain(bridge, timeout=5.0):
+        """Wait for every scheduled sample to reach a terminal shadow outcome."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if (not bridge._shadow_running
+                    and not bridge._shadow_buffer
+                    and bridge._shadow_checks + bridge._shadow_failed
+                    >= bridge._shadow_scheduled):
+                return
+            time.sleep(0.005)
+
+    def test_repeat_collapse_is_shadow_checked_without_activation(
+            self, tmp_path, monkeypatch):
+        bridge = self._bridge(tmp_path, monkeypatch)
+        calls = []
+        monkeypatch.setattr(
+            "cascade_compression.bridge.llm_complete",
+            lambda *a, **k: calls.append(a) or "routine_noise")
+        try:
+            assert not bridge._activated_types
+            assert not bridge._activated_contexts
+            signals = [_make_signal("task_verbose", severity="info",
+                                    namespace="prod", source="controller")
+                       for _ in range(4)]
+            bridge.process(signals)
+            self._drain(bridge)
+
+            assert bridge._shadow_scheduled >= 1
+            assert bridge._shadow_dispatched >= 1
+            assert bridge._shadow_checks >= 1
+            assert bridge._shadow_failed == 0
+            assert calls
+        finally:
+            bridge.close()
+
+    def test_shadow_cost_is_bounded_per_minute(self, tmp_path, monkeypatch):
+        bridge = self._bridge(tmp_path, monkeypatch)
+        bridge._shadow_max_per_minute = 2.0
+        monkeypatch.setattr("cascade_compression.bridge.llm_complete",
+                            lambda *a, **k: "routine_noise")
+        try:
+            signals = [_make_signal("task_verbose", severity="info",
+                                    namespace="prod", source="controller")
+                       for _ in range(6)]
+            bridge.process(signals)
+            self._drain(bridge)
+
+            assert bridge._shadow_scheduled >= 1
+            assert bridge._shadow_scheduled <= 2
+            assert bridge._shadow_rate_limited >= 1
+            assert bridge._shadow_dispatched <= 2
+        finally:
+            bridge.close()
+
+    def test_disagreement_without_activation_does_not_abort_the_batch(
+            self, tmp_path, monkeypatch):
+        """A dedupe sample has no activated context to demote.
+
+        The demotion branch read `_contextual_suppressors[0]` before checking
+        whether any context was activated, so the first honest disagreement on
+        a dedupe-only profile raised and abandoned the rest of the batch.
+        """
+        bridge = self._bridge(tmp_path, monkeypatch)
+        monkeypatch.setattr("cascade_compression.bridge.llm_complete",
+                            lambda *a, **k: "actionable_incident")
+        try:
+            sig = _make_signal("task_verbose", severity="info",
+                               namespace="prod", source="controller")
+            bridge._queue_shadow_samples(
+                CascadeResult(
+                    total_signals=1,
+                    decisions=[CascadeDecision(
+                        signal_id=sig.signal_id,
+                        agent_name="deduplicate",
+                        outcome=Outcome.DEDUPE,
+                        confidence=0.9)],
+                    remaining=[],
+                ),
+                [sig])
+            assert len(bridge._shadow_buffer) == 1
+
+            bridge._run_shadow_llm(bridge._shadow_buffer)
+
+            assert bridge._shadow_checks == 1
+            assert bridge._shadow_demotions == 1
+            assert bridge._shadow_failed == 0
+            assert bridge._fn_count == 1
+        finally:
+            bridge.close()
