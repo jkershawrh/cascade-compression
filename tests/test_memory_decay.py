@@ -112,6 +112,11 @@ class TestRetirement:
 
     def test_retirement_is_recorded_with_a_reason_and_a_lifetime(self):
         archive = MemoryArchive(decay_half_life_seconds=1.0)
+        # These memories are backdated, so the archive must have been
+        # observing since before they were formed or they are not its
+        # turnover. Residency only samples lifetimes this instance provided.
+        archive._observing_since = (
+            datetime.now(timezone.utc) - timedelta(seconds=600))
         victims = [age(archive.store(make_signal(content={"m": str(i)}),
                                      classification="x"), 120)
                    for i in range(3)]
@@ -130,6 +135,28 @@ class TestRetirement:
         assert len(archive._lifetime_samples) == 3
         assert archive.residency_seconds() == 0.0  # below the minimum sample count
         assert archive.stats()["decay_evictions_total"] == 3
+
+    def test_retiring_restored_memories_reports_no_lifetime(self):
+        """The incident: 128,315 s of "residency" on a 1,343 s old process.
+
+        A pass retires what the snapshot restored, whose ``formed_at`` came
+        from the snapshot. Admission reads residency x fraction as the wait
+        it may allow, so the snapshot's age must never become the archive's
+        turnover.
+        """
+        source = MemoryArchive(decay_half_life_seconds=1.0)
+        for i in range(3):
+            age(source.store(make_signal(content={"m": str(i)}),
+                             classification="x"), 86400)
+        archive = MemoryArchive.from_dict(source.to_dict())
+        for memory in archive._memories.values():
+            memory.strength = 0.01
+
+        result = archive.expire_stale(half_life_hours(1.0))
+
+        assert result["evicted"] == 3
+        assert len(archive._lifetime_samples) == 0
+        assert archive.residency_seconds() == 0.0
 
     def test_batch_is_bounded_and_the_rest_are_reported(self):
         archive = MemoryArchive(decay_half_life_seconds=1.0)

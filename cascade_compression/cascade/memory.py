@@ -504,12 +504,21 @@ class MemoryArchive:
             sort_keys=True).encode())
         self._formed_total = 0
         self._evictions_total = 0
+        # When this archive started observing. A restored or federated memory
+        # carries the sender's ``formed_at``, so its age at eviction is an
+        # artefact of when the snapshot was taken, not a lifetime this
+        # instance provided -- and residency_seconds() is the admission wait
+        # budget, so an inflated sample admits work that cannot be applied.
+        # Measured on cascade-aap 2026-12-10 18:09Z: a decay pass retired
+        # restored memories and residency read 128,315 s on a 1,343 s old
+        # process, which switched the door off and refilled the queue at
+        # ~30/s. Only memories formed at or after this instant are sampled.
+        self._observing_since = datetime.now(timezone.utc)
         # Lifetimes (seconds) of recent evictions, newest last. Feeds
         # residency_seconds(), which admission control uses to refuse work
-        # that cannot be applied in time. Not persisted: after a restore the
-        # first evictions re-measure turnover from the restored memories'
-        # own formation times, and until enough exist the estimate is 0.0,
-        # which callers read as "no measurement" and fail open on.
+        # that cannot be applied in time. Not persisted: until enough
+        # lifetimes formed by this instance have been observed the estimate
+        # is 0.0, which callers read as "no measurement" and fail open on.
         self._lifetime_samples: Deque[float] = deque(maxlen=_RESIDENCY_WINDOW)
         # Insertion-ordered dict: O(1) membership for the hot eviction and
         # store dedup paths. A plain list made membership O(n) with n up to
@@ -1145,10 +1154,15 @@ class MemoryArchive:
         Eviction is the only event that proves an age, so this measures
         turnover directly rather than inferring it from formation arrivals.
         An unparseable timestamp is skipped: a fabricated sample would move
-        the admission bound without evidence.
+        the admission bound without evidence, and so would a memory this
+        instance did not form. A restore, a federation import and a handoff
+        all carry the sender's ``formed_at``; sampling those would report the
+        snapshot's age as this instance's turnover, which is exactly the
+        input that disabled the admission door on 2026-12-10.
         """
         if now is None:
             now = datetime.now(timezone.utc)
+        observed_since = self._observing_since
         batch = memories
         if len(batch) > _RESIDENCY_WINDOW:
             # A capacity eviction can retire 1,024 memories at once, and the
@@ -1161,6 +1175,9 @@ class MemoryArchive:
         for memory in batch:
             formed = _parse_formed_at(memory.formed_at)
             if formed is None:
+                continue
+            if formed < observed_since:
+                # It lived through a snapshot, not through this archive.
                 continue
             lifetime = (now - formed).total_seconds()
             if lifetime > 0.0 and math.isfinite(lifetime):
@@ -1178,8 +1195,12 @@ class MemoryArchive:
 
         Callers must read 0.0 as "no measurement" and fail open on it, never
         as "shed everything". It is 0.0 until ``_RESIDENCY_MIN_SAMPLES``
-        evictions have been observed, which includes the first minutes after
-        a restart or a capacity change.
+        evictions of memories this instance formed have been observed, which
+        includes the first minutes after a restart or a capacity change.
+        Memories that arrived through a restore, a federation import or a
+        handoff are excluded: their age when evicted is the sender's, and
+        reporting it turned this bound into a 35 h budget on a 22 min old
+        process.
         """
         samples = self._lifetime_samples
         if len(samples) < _RESIDENCY_MIN_SAMPLES:
@@ -1360,6 +1381,10 @@ class MemoryArchive:
             decay_half_life_seconds = self._decay_half_life_seconds
             decay_rate_per_hour = self._decay_rate_per_hour
             eviction_threshold = self._eviction_threshold
+            # Written once at construction today, but read here like the rest
+            # of the volatile fields so that a later writer cannot race a
+            # monitoring scrape without the omission being visible.
+            observing_since = self._observing_since
         return {
             "size": self.size,
             "max_capacity": self._max_capacity,
@@ -1367,6 +1392,10 @@ class MemoryArchive:
             "evictions_total": self._evictions_total,
             "residency_seconds": round(self.residency_seconds(), 3),
             "residency_samples": len(self._lifetime_samples),
+            # A 0.0 residency is ambiguous on its own: no evictions yet, or
+            # every eviction so far was a memory this instance did not form.
+            # The observation start tells an operator which one they have.
+            "residency_observed_since": observing_since.isoformat(),
             "instance_id": self._instance_id,
             "avg_strength": sum(strengths) / len(strengths) if strengths else 0.0,
             "min_strength": min(strengths) if strengths else 0.0,

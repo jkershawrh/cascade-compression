@@ -161,6 +161,35 @@ Found by a 2026-11-17 review of the deployed instances. None of these are in
   `below_eviction_threshold`; `/stats` reports the policy and the measured
   residency without scanning the archive. Regression tests:
   `tests/test_memory_decay.py` (31). Suite: 1,804 passed / 3 skipped.
+- Keep the residency the admission door reads to the lifetimes this instance
+  actually observed. Scheduled decay made retention real, and in doing so
+  exposed what the measurement had always been reading:
+  `_note_eviction_lifetimes_unlocked` samples `now - formed_at` and a restore
+  preserves the snapshot's `formed_at`, so retiring restored memories reports
+  the snapshot's age as this archive's turnover. On cascade-aap 2026-12-10 the
+  pod started 17:47:30Z; at 18:09:54Z `/stats` reported
+  `memory_residency_seconds` 128,315 -- 35.6 h on a 1,343 s old process --
+  because a decay pass had just retired a batch of restored fossils.
+  `llm_admission_wait_budget_seconds` is that number multiplied by
+  `CASCADE_LLM_QUEUE_RESIDENCY_FRACTION` (1.0 there), so the door stopped
+  refusing: `llm_shed_target_expired` fell to 0 and
+  `durable_queue.pending_entries` rose 3,794 -> 23,093 at ~30/s in five
+  minutes. Before decay this inversion could not happen, because capacity
+  always evicted the fresh 0.1 layer and every sample was a real one. The
+  archive now records when it started observing and samples only memories
+  formed at or after that instant; restored, federated and handed-off memories
+  are excluded, and residency stays 0.0 -- read as "no measurement", failing
+  open -- until 64 lifetimes this instance provided have been evicted.
+  `/memories/stats` reports `residency_observed_since`, because a 0.0 caused
+  by "nothing evicted yet" and one caused by "only restored memories have
+  been evicted" are the same number and different problems. The trade is a
+  warm-up after every restart: until 64 lifetimes this instance formed have
+  been evicted the door stays open, and how long that takes is set by the
+  retention policy and the arrival rate, not by an operator knob. That 0.0 is
+  the fail-open state to expect, not a fault.
+  Regression tests: 3 (2 in `tests/test_llm_admission_residency.py`, 1 in
+  `tests/test_memory_decay.py`), each failing with the observation-start guard
+  removed. Suite: 1,807 passed / 3 skipped.
 
 ## 0.2.1rc1 - 2026-11-12
 

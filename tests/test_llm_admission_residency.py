@@ -57,6 +57,16 @@ def set_residency(archive, seconds, capacity=None):
         archive._lifetime_samples.append(float(seconds))
 
 
+def observing_since(archive, seconds=600.0):
+    """Pretend the archive has been observing for a while.
+
+    Residency only samples memories this instance formed, so a test that
+    backdates ``formed_at`` must also move the observation start behind it.
+    """
+    archive._observing_since = (
+        datetime.now(timezone.utc) - timedelta(seconds=seconds))
+
+
 def age_queue(bridge, seconds):
     """Backdate the normal lane's head so its measured age is ``seconds``.
 
@@ -111,6 +121,7 @@ class TestResidencyMeasurement:
 
     def test_an_eviction_reports_the_lifetime_it_observed(self):
         archive = MemoryArchive(max_capacity=10)
+        observing_since(archive)
         memory = archive.store(make_signal(), classification="")
         # Both spellings occur across a state restore and a federation import.
         memory.formed_at = (
@@ -120,6 +131,56 @@ class TestResidencyMeasurement:
         archive._note_eviction_lifetimes_unlocked([memory])
 
         assert archive._lifetime_samples[-1] == pytest.approx(90.0, abs=2.0)
+
+    def test_a_restored_memory_is_not_a_sample(self):
+        """A snapshot's age is not this instance's turnover.
+
+        Measured on cascade-aap 2026-12-10 18:09Z: a decay pass retired
+        restored fossils and residency read 128,315 s on a 1,343 s old
+        process. The admission budget is residency x fraction, so that
+        reported a 35 h wait as allowable and the door admitted work it could
+        not apply.
+        """
+        source = MemoryArchive(max_capacity=10)
+        memory = source.store(make_signal(), classification="")
+        memory.formed_at = (
+            datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+
+        archive = MemoryArchive.from_dict(source.to_dict())
+        restored = next(iter(archive._memories.values()))
+        restored.strength = 0.001
+
+        # The same path the decay timer takes: retire the spent memory.
+        archive.expire_stale(1.0)
+
+        assert archive.decay_counters()["decay_evictions_total"] == 1
+        assert len(archive._lifetime_samples) == 0, "a restored age is not a lifetime"
+        assert archive.residency_seconds() == 0.0
+
+        # Counter-factual: the same retirement does produce a sample when the
+        # observation start sits behind the memory's formation time, so the
+        # assertion above is the guard and not some other early return.
+        control = MemoryArchive.from_dict(source.to_dict())
+        next(iter(control._memories.values())).strength = 0.001
+        control._observing_since = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+        control.expire_stale(1.0)
+
+        assert len(control._lifetime_samples) == 1
+
+    def test_a_memory_formed_here_is_still_a_sample_after_a_restore(self):
+        source = MemoryArchive(max_capacity=10)
+        old = source.store(make_signal(), classification="")
+        old.formed_at = (
+            datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        archive = MemoryArchive.from_dict(source.to_dict())
+
+        fresh = archive.store(make_signal(signal_type="fresh"), classification="")
+        archive._note_eviction_lifetimes_unlocked([old, fresh])
+
+        # The restored one is skipped, the locally formed one is measured.
+        assert len(archive._lifetime_samples) == 1
+        assert archive._lifetime_samples[-1] < 5.0
 
     def test_an_unreadable_formation_time_is_not_a_sample(self):
         archive = MemoryArchive(max_capacity=10)
@@ -133,6 +194,7 @@ class TestResidencyMeasurement:
 
     def test_a_large_eviction_batch_is_sampled_not_parsed_whole(self):
         archive = MemoryArchive(max_capacity=10_000)
+        observing_since(archive)
         memories = [
             archive.store(make_signal(signal_type=f"batch{index}"), classification="")
             for index in range(600)
@@ -164,6 +226,9 @@ class TestResidencyMeasurement:
         # An operator must be able to tell a measured residency from a
         # fail-open 0.0.
         assert stats["residency_samples"] == _RESIDENCY_MIN_SAMPLES
+        # ...and to tell "no evictions yet" from "only restored memories
+        # have been evicted", which looks identical at 0.0.
+        assert stats["residency_observed_since"]
 
 
 class TestAdmissionBound:
