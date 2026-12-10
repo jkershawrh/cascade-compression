@@ -410,6 +410,22 @@ class CascadeBridge(LifecycleControls):
             1, int(os.getenv("CASCADE_LLM_MAX_INFLIGHT", "1")),
         )
         self._llm_slots = threading.BoundedSemaphore(self._llm_max_inflight)
+        # Admission window for classification work, as a multiple of the
+        # archive's measured residency. Queueing an entry that cannot be
+        # applied before its memory target is evicted does not preserve the
+        # work, it only defers the loss and spends a model call collecting it
+        # (cascade-aap, 2026-12-10: 54 of 48,273 completions applied). 0
+        # disables the bound and restores unconditional admission.
+        try:
+            self._llm_admission_window_fraction = max(
+                0.0, float(os.getenv("CASCADE_LLM_QUEUE_RESIDENCY_FRACTION", "1.0")),
+            )
+        except ValueError:
+            self._llm_admission_window_fraction = 1.0
+        self._llm_shed_target_expired = 0
+        self._llm_shed_target_expired_by_severity: Dict[str, int] = defaultdict(int)
+        self._llm_dropped_dead_target_predispatch = 0
+        self._llm_dead_target_log_at = None
         self._llm_inflight = 0
         self._llm_peak_inflight = 0
         self._llm_inflight_lock = threading.Lock()
@@ -1130,9 +1146,21 @@ class CascadeBridge(LifecycleControls):
 
     def _enqueue_llm_signals(self, signals: list, value_rule_labels: dict = None, *, memory_targets=None) -> bool:
         value_rule_labels = value_rule_labels or {}
+        # The priority lane is dispatched ahead of the normal buffer, so its
+        # wait is not the backlog's wait: shedding critical/high work on a
+        # normal-lane measurement would discard the one class of signal that
+        # would actually have been served in time.
+        shed_budget = self._llm_admission_wait_budget()
         with self._llm_queue_lock:
+            shed_undeliverable = (
+                shed_budget > 0.0
+                and self._llm_normal_lane_head_age_seconds() > shed_budget
+            )
             for sig in signals:
                 self._llm_accounting_enqueued += 1
+                if shed_undeliverable and sig.severity not in {"critical", "high"}:
+                    self._shed_undeliverable_locked(sig)
+                    continue
                 entry = AdmittedQueueEntry(sig)
                 content, truncated = self._compact_llm_content(sig.content)
                 if self._durable_queue is not None:
@@ -1218,6 +1246,73 @@ class CascadeBridge(LifecycleControls):
             return accepted and spooled
         return spooled
 
+    def _drop_dead_targets_locked(self, batch: list) -> list:
+        """Resolve entries whose linked memories were already evicted.
+
+        `apply()` discards exactly these after the model has answered, and an
+        answer to an evicted target can never be applied, so the model call is
+        pure loss. The eviction is final: `_admit_memory` moves the victim's
+        content hash into the rejection set, so nothing re-creates the target.
+        Checking before dispatch leaves the loss identical and removes the
+        cost that keeps the rest of the queue waiting.
+
+        Members are independent observations, so an entry survives if any
+        linked memory is still present. An entry with no readable link is kept:
+        absence of evidence is not evidence of eviction.
+        """
+        archive = self.memory_archive
+        if archive is None or not batch:
+            return batch
+        live = []
+        dead = []
+        for entry in batch:
+            links = [value for value in (entry.get("_memory_ids") or {}).values() if value]
+            if not links:
+                live.append(entry)
+                continue
+            survivors = 0
+            for raw in links:
+                try:
+                    memory_id = UUID(raw)
+                except (ValueError, TypeError, AttributeError):
+                    survivors += 1
+                    continue
+                if archive.get(memory_id) is not None:
+                    survivors += 1
+            (live if survivors else dead).append(entry)
+        if dead:
+            self._discard_pending_memory_ids(dead, status="dropped")
+            members = sum(
+                len(entry.get("_memory_ids") or {}) for entry in dead
+            )
+            # These members never reached dispatch, so they are queued drops:
+            # ``queued + in_flight + succeeded + failed + dropped`` must still
+            # close against ``enqueued``.
+            self._llm_accounting_dropped += members
+            self._llm_dropped += len(dead)
+            for entry in dead:
+                self._llm_dropped_by_severity[
+                    entry.get("severity", "unknown")] += 1
+            self._llm_dropped_target_evicted += members
+            self._llm_dropped_dead_target_predispatch += members
+            # This can fire once per dispatch loop, and on cascade-aap it
+            # resolves every batch, so the line is throttled: the counters are
+            # the per-second signal, and the totals below keep the suppressed
+            # lines from costing any information. ``None`` rather than 0.0,
+            # because a monotonic clock is not required to start at zero.
+            now = time.monotonic()
+            if (self._llm_dead_target_log_at is None
+                    or now - self._llm_dead_target_log_at >= 60.0):
+                self._llm_dead_target_log_at = now
+                log.warning(
+                    "Discarding %d queued entry (%d member) before dispatch: "
+                    "linked memory evicted before classification "
+                    "(%d member cumulative)",
+                    len(dead), members,
+                    self._llm_dropped_dead_target_predispatch,
+                )
+        return live
+
     def _dispatch_llm_batches(self) -> None:
         if (self._closed or not self._durable_memory_checkpoint_healthy
                 or not completion.resume(self) or not self._classification_dispatch_enabled()):
@@ -1283,6 +1378,15 @@ class CascadeBridge(LifecycleControls):
                         - sum(self._entry_queue_bytes(sig) for sig in normal),
                     )
                     batch.extend(normal)
+                batch = self._drop_dead_targets_locked(batch)
+                if not batch:
+                    # Everything sliced from the queues was already
+                    # undeliverable. Release the worker slot taken above and
+                    # let the loop re-check: the remaining buffers may still
+                    # hold live work.
+                    with self._llm_lock:
+                        self._llm_active_threads -= 1
+                    continue
                 dispatched_signals = sum(
                     len(sig.get("_signal_ids") or [sig.get("signal_id", "")])
                     for sig in batch
@@ -1577,6 +1681,68 @@ class CascadeBridge(LifecycleControls):
             if isinstance(entry, AdmittedQueueEntry) and entry.admission_key is not None
             and self._can_coalesce(entry)
         }
+
+    def _llm_admission_wait_budget(self) -> float:
+        """How long a classification result may wait and still be applicable.
+
+        The bound in seconds, or 0.0 when it must not bind: no archive, no
+        measurement yet, or the operator turned it off. A zero rate means the
+        estimate is unknown (restart, idle instance) and admission stays open,
+        so this can only refuse work after it has measured that refusal is
+        correct.
+        """
+        fraction = self._llm_admission_window_fraction
+        if fraction <= 0.0 or self.memory_archive is None:
+            return 0.0
+        try:
+            residency = self.memory_archive.residency_seconds()
+        except Exception:  # noqa: BLE001 - never block admission on a stat
+            return 0.0
+        if residency <= 0.0:
+            return 0.0
+        return residency * fraction
+
+    def _llm_normal_lane_head_age_seconds(self) -> float:
+        """How long the front of the normal lane has already waited.
+
+        The lane is FIFO, so this is a lower bound on any new admission's
+        wait -- a quantity that can only refuse work once the front is
+        provably too old, never on a prediction about the future. Read from
+        the head rather than scanned: entries are appended with increasing
+        enqueue time and retired from the front, so the head is the oldest.
+
+        The one path that appends out of order is durable restore, which
+        re-enters a spool at the tail. It can only make this smaller than the
+        true oldest wait, and a smaller wait admits work, so the error is in
+        the fail-open direction.
+        """
+        buffer = self._llm_buffer
+        if not buffer:
+            return 0.0
+        stamp = buffer[0].get("_enqueued_at")
+        if not stamp:
+            return 0.0
+        try:
+            oldest = datetime.fromisoformat(stamp)
+        except (TypeError, ValueError):
+            return 0.0
+        return max(0.0, (datetime.now(timezone.utc) - oldest).total_seconds())
+
+    def _shed_undeliverable_locked(self, sig) -> None:
+        """Refuse one new entry that cannot be applied before its target dies.
+
+        The memory itself is already formed and stays in the archive; only the
+        advisory classification is refused, so this loses no observation. The
+        pending signal→memory link is dropped so a late result cannot write
+        back to an observation this instance never admitted.
+        """
+        signal_id = str(sig.signal_id)
+        self._llm_shed_target_expired += 1
+        self._llm_shed_target_expired_by_severity[
+            sig.severity if isinstance(sig.severity, str) else "unknown"] += 1
+        self._llm_accounting_dropped += 1
+        with self._pending_memory_lock:
+            self._pending_memory_ids.pop(signal_id, None)
 
     def _llm_oldest_queue_age_seconds(self) -> float:
         with self._llm_queue_lock:
@@ -3571,6 +3737,11 @@ class CascadeBridge(LifecycleControls):
                 "gcl_builtin_fails": self._gcl_builtin_fails,
                 "llm_dropped": self._llm_dropped,
                 "llm_dropped_by_severity": dict(self._llm_dropped_by_severity),
+                "llm_shed_target_expired": self._llm_shed_target_expired,
+                "llm_shed_target_expired_by_severity": dict(
+                    self._llm_shed_target_expired_by_severity),
+                "llm_dropped_dead_target_predispatch": (
+                    self._llm_dropped_dead_target_predispatch),
                 "llm_payloads_truncated": self._llm_payloads_truncated,
                 "llm_priority_dropped": self._llm_priority_dropped,
                 "ledger_writes_dropped": self._ledger_writes_dropped,
@@ -3668,6 +3839,18 @@ class CascadeBridge(LifecycleControls):
             self._llm_dropped = state.get("llm_dropped", 0)
             self._llm_dropped_by_severity = defaultdict(
                 int, state.get("llm_dropped_by_severity", {}),
+            )
+            # Sub-counts of `llm_dropped`. They are census counters, not
+            # per-process flow, so they resume with their parent rather than
+            # restarting at zero and reading as a drop in loss after a roll.
+            self._llm_shed_target_expired = state.get(
+                "llm_shed_target_expired", 0,
+            )
+            self._llm_shed_target_expired_by_severity = defaultdict(
+                int, state.get("llm_shed_target_expired_by_severity", {}),
+            )
+            self._llm_dropped_dead_target_predispatch = state.get(
+                "llm_dropped_dead_target_predispatch", 0,
             )
             self._llm_payloads_truncated = state.get("llm_payloads_truncated", 0)
             self._llm_priority_dropped = state.get("llm_priority_dropped", 0)
@@ -3936,6 +4119,11 @@ class CascadeBridge(LifecycleControls):
         stats["llm_inflight"] = self._llm_inflight
         stats["llm_peak_inflight"] = self._llm_peak_inflight
         stats["llm_max_inflight"] = self._llm_max_inflight
+        stats["llm_admission_window_fraction"] = self._llm_admission_window_fraction
+        stats["llm_admission_wait_budget_seconds"] = round(
+            self._llm_admission_wait_budget(), 3)
+        stats["llm_normal_lane_head_age_seconds"] = round(
+            self._llm_normal_lane_head_age_seconds(), 3)
         stats["classification_completion_pending"] = len(self._completion_pending)
         stats["classification_ack_pending"] = len(self._completion_ack)
         # Markers whose snapshot has not landed yet: their spool rows are

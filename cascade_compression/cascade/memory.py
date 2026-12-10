@@ -14,11 +14,13 @@ import hashlib
 import json
 import math
 import threading
+import time
+from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import wraps
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional
 from uuid import UUID, uuid4
 
 from .protocol import Signal
@@ -39,6 +41,17 @@ _EVICTION_FRACTION = 0.1
 # events under the archive lock — observed to starve the service loop
 # (production, 2026-11-12: /health latency 0.1s -> 10s+, liveness kills).
 _EVICTION_MAX_BATCH = 1024
+
+# Formation-rate window behind residency_seconds(). A rolling window over
+# real timestamps is exact and has no seed skew: seeding from a single
+# tiny inter-arrival would report an absurd rate (and therefore an absurdly
+# short residency) for the first seconds after startup, which is the
+# direction that sheds work instead of failing open. At the measured aap
+# rate (44.7/s) 256 formations span ~5.7 s.
+_FORMATION_WINDOW = 256
+# Marks required before the rate is trusted at all. Below this the span is
+# too short for a handful of fast formations not to dominate the estimate.
+_FORMATION_MIN_SAMPLES = 64
 
 
 @dataclass
@@ -435,6 +448,10 @@ class MemoryArchive:
             sort_keys=True).encode())
         self._formed_total = 0
         self._evictions_total = 0
+        # Monotonic timestamps of recent formations, newest last. Feeds
+        # residency_seconds(), which admission control uses to refuse work
+        # that cannot be applied in time.
+        self._formation_marks: Deque[float] = deque(maxlen=_FORMATION_WINDOW)
         # Insertion-ordered dict: O(1) membership for the hot eviction and
         # store dedup paths. A plain list made membership O(n) with n up to
         # 2x capacity — ~100M comparisons per admission at 50K capacity
@@ -925,6 +942,41 @@ class MemoryArchive:
         self._memories[memory.memory_id] = memory
         self._hash_index[memory.content_hash] = memory.memory_id
         self._formed_total += 1
+        self._note_formation_unlocked()
+
+    def _note_formation_unlocked(self) -> None:
+        """Record one formation so the rate can be measured over real time."""
+        self._formation_marks.append(time.monotonic())
+
+    def _formation_rate_unlocked(self) -> float:
+        """Formations per second across the retained window, or 0.0 if unknown."""
+        marks = self._formation_marks
+        if len(marks) < _FORMATION_MIN_SAMPLES:
+            return 0.0
+        span = marks[-1] - marks[0]
+        if span <= 0.0:
+            return 0.0
+        return (len(marks) - 1) / span
+
+    @_archive_locked
+    def residency_seconds(self) -> float:
+        """How long a newly formed memory is expected to survive.
+
+        Capacity divided by the measured formation rate. The archive evicts to
+        stay at capacity, so this is observed turnover, not a policy constant.
+
+        The comparison it feeds is sound even while the archive is still
+        filling: a queued entry older than capacity/rate was enqueued before
+        at least `capacity` further memories formed, so a full turnover has
+        happened since -- the loss is an inference from counts, not a
+        prediction about the future. Returns 0.0 when the rate is not yet
+        known, which callers must read as "no measurement" and fail open on,
+        never as "shed everything".
+        """
+        rate = self._formation_rate_unlocked()
+        if rate <= 0.0:
+            return 0.0
+        return self._max_capacity / rate
 
     @_archive_locked
     def pending_event_count(self):
@@ -1092,6 +1144,7 @@ class MemoryArchive:
             "max_capacity": self._max_capacity,
             "formed_total": self._formed_total,
             "evictions_total": self._evictions_total,
+            "residency_seconds": round(self.residency_seconds(), 3),
             "instance_id": self._instance_id,
             "avg_strength": sum(strengths) / len(strengths) if strengths else 0.0,
             "min_strength": min(strengths) if strengths else 0.0,

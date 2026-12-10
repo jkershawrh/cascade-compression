@@ -75,6 +75,31 @@ Found by a 2026-11-17 review of the deployed instances. None of these are in
   a name whose row is gone closes as `dropped`, the same booking TTL expiry
   uses. Regression tests: `tests/test_spool_orphan_window.py`.
   Suite: 1,748 passed / 3 skipped.
+- Refuse classification work that cannot be applied before its memory target
+  is evicted. `apply()` was already discarding such work, but only after the
+  model had answered, so the cost was paid in full and the loss was booked as
+  a classification. Measured on cascade-aap 2026-12-10: 44.7 formations/s
+  against a measured 224 s residency, a queue 1,267 s deep, and 54 of 48,273
+  completions applied -- every completion in a 121 s window was discarded
+  (`llm_classified` and `llm_dropped_target_evicted` both +0.570/s). No
+  capacity fixes this: holding the backlog for as long as it takes needs an
+  unbounded archive, because the backlog grows at +3.4/s. Two bounds now
+  answer it. Admission refuses a normal-lane entry once that lane's own FIFO
+  head has already waited longer than the archive's measured residency
+  (`CASCADE_LLM_QUEUE_RESIDENCY_FRACTION`, default 1.0; 0 disables), which is
+  a measurement of the queue, never a prediction, and fails open while the
+  formation rate is unknown. The priority lane is exempt, and is not used as
+  evidence for a normal entry, because it is dispatched ahead of that
+  backlog. Dispatch also resolves entries whose linked memories are already
+  gone before spending a model call; the eviction is final, since
+  `_admit_memory` moves the victim's content hash into the rejection set, so
+  the loss is identical and the call is not. Both doors book their refusals
+  as queued drops, so the admission identity still closes against
+  `enqueued` instead of resurfacing as `unattributed`; the pre-dispatch log
+  line is throttled because it fires once per dispatch loop, and the counters
+  carry the rate. Regression tests:
+  `tests/test_llm_admission_residency.py` (19; 5 fail with either bound
+  removed).
 
 ## 0.2.1rc1 - 2026-11-12
 
