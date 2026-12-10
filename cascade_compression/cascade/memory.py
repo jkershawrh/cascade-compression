@@ -41,6 +41,36 @@ _EVICTION_FRACTION = 0.1
 # (production, 2026-11-12: /health latency 0.1s -> 10s+, liveness kills).
 _EVICTION_MAX_BATCH = 1024
 
+# Decay is the only mechanism that lets a strength-saturated archive forget.
+# Capacity eviction is strength-ordered (weakest first) and consolidation's
+# boost is capped at 1.0, so a memory at full strength can never be selected
+# while any weaker memory exists. Nothing scheduled decay: ``decay_all`` and
+# ``decay_all_typed`` were called only by tests, and consolidation only by
+# ``POST /consolidate``. On cascade-aap (2026-12-10) that left 95.6 % of the
+# archive at exactly 1.000 and untouched for over a day, while the only
+# evictable population was the freshly formed 0.1 layer: a new memory lived
+# 0.118 s, far shorter than any recurrence interval, so dedupe reinforcement
+# could never rescue it and every classification completed too late
+# ("linked memory evicted before application").
+#
+# A 300 s half-life retires a saturated survivor below the eviction threshold
+# in about 1,290 s and gives an info-severity memory (initial strength 0.1)
+# exactly one half-life of life, so the retention an operator gets is
+# ``half_life * log2(initial_strength / threshold)``. Capacity must be sized
+# from the same budget -- ``capacity >= formation_rate * retention`` -- or the
+# archive still discards evidence the queue has not reached yet.
+_DEFAULT_DECAY_HALF_LIFE_SECONDS = 300.0
+# Strength below which a memory is no longer evidence. Same value
+# consolidate() defaults to, so a decay pass and a re-cascade agree on what
+# "spent" means.
+_DEFAULT_EVICTION_THRESHOLD = 0.05
+# Retirements per decay pass. Every pass decays the whole archive (O(n)
+# arithmetic), but removals are batched: the first pass after a roll retires
+# a saturated archive, and queueing tens of thousands of audit events under
+# the archive lock in one tick is the same starvation that bounded capacity
+# eviction (production, 2026-11-12).
+_DEFAULT_STALE_EVICTION_BATCH = 1000
+
 # Evicted-memory lifetimes behind residency_seconds(). Each eviction is one
 # direct observation of how long a memory actually lived, which is exactly
 # the quantity the admission bound needs.
@@ -433,7 +463,8 @@ class MemoryArchive:
     """Capacity-bounded, in-memory survivor archive."""
 
     def __init__(self, max_capacity: int = _DEFAULT_MAX_CAPACITY,
-                 instance_id: str = "", *, audit_backpressure: bool = False):
+                 instance_id: str = "", *, audit_backpressure: bool = False,
+                 decay_half_life_seconds: float = _DEFAULT_DECAY_HALF_LIFE_SECONDS):
         if type(audit_backpressure) is not bool:
             raise ValueError("audit_backpressure must be a boolean")
         self._memories: Dict[UUID, Memory] = {}
@@ -494,6 +525,14 @@ class MemoryArchive:
         self._handoff_id = str(uuid4())
         self._handoff_offset = 0
         self._decay_config = None
+        # Retention policy. ``expire_stale`` reads the half-life, not the
+        # DecayConfig default (0.01/h -- 230 h to walk a saturated memory down
+        # to the 0.1 layer, i.e. no retention policy at all).
+        self._eviction_threshold = _DEFAULT_EVICTION_THRESHOLD
+        self.set_decay_half_life(decay_half_life_seconds)
+        self._decay_passes = 0
+        self._decay_evictions_total = 0
+        self._decay_last_pass_at: Optional[str] = None
 
     @property
     def size(self) -> int:
@@ -655,6 +694,129 @@ class MemoryArchive:
                 rate = self._decay_config.rate_for(memory.signal.signal_type)
                 memory.strength *= math.exp(-rate * hours_elapsed)
                 memory.strength = max(memory.strength, 0.0)
+
+    def set_decay_half_life(self, seconds: float) -> None:
+        """Set how fast strength halves, which is the retention policy.
+
+        Half-life is the only knob that turns a strength-ordered archive over
+        in bounded time: a memory formed at ``s0`` falls below the eviction
+        threshold after ``half_life * log2(s0 / threshold)`` seconds. Pair it
+        with capacity (``formation_rate * retention``) or the archive still
+        discards evidence the queue has not reached yet.
+        """
+        seconds = float(seconds)
+        if not math.isfinite(seconds) or seconds <= 0.0:
+            raise ValueError("decay half-life must be a positive number of seconds")
+        self._decay_half_life_seconds = seconds
+        self._decay_rate_per_hour = math.log(2.0) * 3600.0 / seconds
+
+    def decay_half_life_seconds(self) -> float:
+        return self._decay_half_life_seconds
+
+    def decay_rate_per_hour(self) -> float:
+        return self._decay_rate_per_hour
+
+    def _decay_rate_for(self, signal_type: str) -> float:
+        """Per-type override if one was configured, else the archive half-life.
+
+        ``decay_all_typed`` uses the DecayConfig default of 0.01/h, which no
+        retention target can satisfy. A scheduled pass must not inherit it, so
+        only an explicit per-type rate outranks the half-life.
+        """
+        if (self._decay_config is not None
+                and self._decay_config.has_override(signal_type)):
+            return self._decay_config.rate_for(signal_type)
+        return self._decay_rate_per_hour
+
+    @_archive_locked
+    def expire_stale(self, hours_elapsed: float, *, eviction_threshold: Optional[float] = None,
+                     max_evictions: int = _DEFAULT_STALE_EVICTION_BATCH,
+                     now: Optional[datetime] = None) -> Dict[str, Any]:
+        """Decay every memory by the elapsed time, then retire the spent ones.
+
+        One pass is one observation of elapsed time: callers pass the time
+        that actually passed since their previous pass, never a wall-clock
+        difference since process start, so a restart does not apply its
+        downtime as decay (the archive has no measurement of it) and the
+        archival clock cannot run ahead of a real interval.
+
+        Retirements are capped at ``max_evictions`` per pass. The rest stay
+        below the threshold and are retired by later passes, so the first
+        pass against a saturated archive spreads its retirement over minutes
+        instead of queueing tens of thousands of audit events in one tick.
+
+        A memory is never removed without a recorded ``evicted`` event: if the
+        audit buffer cannot admit the batch, the whole batch is deferred and
+        reported as ``deferred`` rather than dropped silently.
+
+        ``last_modified_at`` is deliberately untouched -- decay is not use,
+        and the age of real touches is the evidence that a memory is spent.
+        """
+        hours = float(hours_elapsed)
+        if not math.isfinite(hours) or hours < 0.0:
+            raise ValueError("hours_elapsed must be a non-negative finite number")
+        threshold = (self._eviction_threshold if eviction_threshold is None
+                     else float(eviction_threshold))
+        if not 0.0 < threshold <= 1.0:
+            raise ValueError("eviction_threshold must be in (0.0, 1.0]")
+        if now is None:
+            now = datetime.now(timezone.utc)
+
+        result: Dict[str, Any] = {
+            "decayed": 0,
+            "evicted": 0,
+            "deferred": 0,
+            "remaining_below_threshold": 0,
+            "threshold": threshold,
+            "hours_elapsed": hours,
+        }
+        if hours == 0.0 or not self._memories:
+            return result
+
+        for memory in self._memories.values():
+            rate = self._decay_rate_for(memory.signal.signal_type)
+            memory.strength = max(memory.strength * math.exp(-rate * hours), 0.0)
+        result["decayed"] = len(self._memories)
+
+        spent = [m for m in self._memories.values() if m.strength < threshold]
+        result["remaining_below_threshold"] = len(spent)
+        limit = max(0, int(max_evictions))
+        victims = (heapq.nsmallest(limit, spent, key=lambda m: m.strength)
+                   if spent and limit else [])
+        if victims:
+            try:
+                self._queue_events([MemoryEvent(
+                    m.memory_id, "evicted",
+                    details={"final_strength": m.strength, "reason": "decay"},
+                ) for m in victims])
+            except MemoryEventBackpressure:
+                # No recorded reason, no removal.
+                result["deferred"] = len(victims)
+                self._note_decay_pass(now)
+                return result
+
+            self._note_eviction_lifetimes_unlocked(victims, now=now)
+            for victim in victims:
+                # Retirement is final for the same reason capacity and
+                # consolidation eviction are: a federated peer that still
+                # holds this content would re-import it at the sender's
+                # strength, pinning a memory this instance has already
+                # judged spent. Decay re-decays by elapsed time only, so the
+                # import would restart the clock rather than finish it.
+                self._add_to_rejection_set(victim.content_hash)
+                self._hash_index.pop(victim.content_hash, None)
+                del self._memories[victim.memory_id]
+                self._evictions_total += 1
+            self._decay_evictions_total += len(victims)
+            result["evicted"] = len(victims)
+            result["remaining_below_threshold"] = len(spent) - len(victims)
+
+        self._note_decay_pass(now)
+        return result
+
+    def _note_decay_pass(self, now: datetime) -> None:
+        self._decay_passes += 1
+        self._decay_last_pass_at = now.isoformat()
 
     def _add_to_rejection_set(self, content_hash: str) -> None:
         if content_hash and content_hash not in self._rejection_set:
@@ -1189,6 +1351,15 @@ class MemoryArchive:
         with self._lock:
             strengths = [m.strength for m in self._memories.values()]
             sources = {m.source_instance for m in self._memories.values() if m.source_instance}
+            # The decay counters are written by the timer thread inside the
+            # same lock. Read them here too, so a monitoring snapshot cannot
+            # pair a size from one pass with a pass count from the next.
+            decay_passes = self._decay_passes
+            decay_last_pass_at = self._decay_last_pass_at
+            decay_evictions_total = self._decay_evictions_total
+            decay_half_life_seconds = self._decay_half_life_seconds
+            decay_rate_per_hour = self._decay_rate_per_hour
+            eviction_threshold = self._eviction_threshold
         return {
             "size": self.size,
             "max_capacity": self._max_capacity,
@@ -1202,6 +1373,34 @@ class MemoryArchive:
             "max_strength": max(strengths) if strengths else 0.0,
             "federated_sources": len(sources),
             "rejection_set_size": len(self._rejection_set),
+            # Retention is observable or it is not a policy. Without these a
+            # scheduled decay pass that never runs (or runs against a
+            # half-life too slow to matter) looks exactly like one that works,
+            # which is how the archive froze at 95.6 % saturated unnoticed.
+            "decay_half_life_seconds": decay_half_life_seconds,
+            "decay_rate_per_hour": round(decay_rate_per_hour, 6),
+            "decay_passes": decay_passes,
+            "decay_last_pass_at": decay_last_pass_at,
+            "decay_evictions_total": decay_evictions_total,
+            "below_eviction_threshold": sum(
+                1 for s in strengths if s < eviction_threshold),
+        }
+
+    @_archive_locked
+    def decay_counters(self) -> Dict[str, Any]:
+        """The decay policy and counters, without scanning the archive.
+
+        ``/stats`` is scraped far more often than ``/memories/stats`` and must
+        not pay a full strength scan per scrape, so the distribution stays in
+        ``stats()`` and the counters live here -- read under the archive lock
+        the timer thread mutates them with.
+        """
+        return {
+            "decay_half_life_seconds": self._decay_half_life_seconds,
+            "decay_passes": self._decay_passes,
+            "decay_evictions_total": self._decay_evictions_total,
+            "decay_last_pass_at": self._decay_last_pass_at,
+            "residency_seconds": round(self.residency_seconds(), 3),
         }
 
     def to_dict(self) -> Dict[str, Any]:
@@ -1213,6 +1412,11 @@ class MemoryArchive:
                     "evictions_total": self._evictions_total,
                     "instance_id": self._instance_id,
                     "max_capacity": self._max_capacity,
+                    # Accounting, not policy: the half-life comes from the
+                    # operator on every start, so a persisted value must not
+                    # pin an instance to a retention target it has outgrown.
+                    "decay_evictions_total": self._decay_evictions_total,
+                    "decay_passes": self._decay_passes,
                 },
                 "rejection_set": list(self._rejection_set),
                 "handoff_id": self._handoff_id,
@@ -1230,6 +1434,8 @@ class MemoryArchive:
         )
         archive._formed_total = stats.get("formed_total", 0)
         archive._evictions_total = stats.get("evictions_total", 0)
+        archive._decay_evictions_total = stats.get("decay_evictions_total", 0)
+        archive._decay_passes = stats.get("decay_passes", 0)
         archive._rejection_set = dict.fromkeys(data.get("rejection_set", []))
         if "handoff_id" in data:
             archive._handoff_id = str(UUID(data["handoff_id"]))

@@ -99,6 +99,10 @@ async def lifespan(app: FastAPI):
     )
     _memory_archive = _bridge.memory_archive
     _bridge.start_verdict_poll_timer()
+    # Retention is scheduled, not implied: without this pass nothing ever
+    # lowers a strength, capacity eviction can only pick the fresh weakest
+    # layer, and every classification completes after its target is gone.
+    _bridge.start_memory_decay_timer()
     _memory_digest = digest_from_env()
     if _memory_archive:
         # Newly federated memories spool durably for the hourly digest.

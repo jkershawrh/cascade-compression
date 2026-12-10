@@ -494,6 +494,12 @@ class CascadeBridge(LifecycleControls):
         # construct a bridge without starting it.
         self._verdict_poll_stop = threading.Event()
         self._verdict_poll_timer_started = False
+        # Decay runs on a clock of its own (see start_memory_decay_timer).
+        # Nothing scheduled it before 2026-12-10, which is why strengths only
+        # ever rose and capacity eviction could only ever pick the fresh
+        # weakest layer.
+        self._memory_decay_stop = threading.Event()
+        self._memory_decay_timer_started = False
         self._defer_verdict_feedback_save = False
         self._verdict_mode = os.getenv("CASCADE_VERDICT_MODE", "strict").strip().lower()
         if self._verdict_mode not in {"strict", "legacy"}:
@@ -655,8 +661,17 @@ class CascadeBridge(LifecycleControls):
 
         self._memory_enabled = bool(os.getenv("CASCADE_MEMORY_ENABLED", "1"))
         self._memory_max = int(os.getenv("CASCADE_MEMORY_MAX", "10000"))
-        self.memory_archive = (MemoryArchive(max_capacity=self._memory_max, audit_backpressure=True)
-                               if self._memory_enabled else None)
+        # Retention is a policy, so it is read from the environment on every
+        # start and never restored from a snapshot: capacity is sized from the
+        # same budget (formation_rate * retention), and an operator who
+        # outgrows one has outgrown the other.
+        self._memory_decay_half_life = float(os.getenv(
+            "CASCADE_MEMORY_DECAY_HALF_LIFE_SECONDS", "300"))
+        self.memory_archive = (MemoryArchive(
+            max_capacity=self._memory_max,
+            decay_half_life_seconds=self._memory_decay_half_life,
+            audit_backpressure=True)
+            if self._memory_enabled else None)
         self.suppression_archive = SuppressionArchive(max_capacity=self._memory_max) if self._memory_enabled else None
 
         # Meta-cascade: self-monitoring signals
@@ -3476,6 +3491,93 @@ class CascadeBridge(LifecycleControls):
             return False
         return True
 
+    def start_memory_decay_timer(self):
+        """Retire spent memories on a clock, so capacity is a real bound.
+
+        Nothing scheduled decay before this: ``decay_all_typed`` was called
+        only by tests, and consolidation only by ``POST /consolidate``. Since
+        consolidation's boost is capped at 1.0 and capacity eviction is
+        strength-ordered, that made a saturated archive permanently inedible:
+        measured on cascade-aap (2026-12-10), 95.6 % of memories sat at 1.000
+        and untouched for over a day while the only evictable population was
+        the fresh 0.1 layer, so a new memory lived 0.118 s -- far shorter than
+        any recurrence interval, which is why 99 % of classifications
+        completed after their target was already gone.
+
+        Each pass decays by the time that actually elapsed since the previous
+        pass, so a restart never applies its downtime as decay. The first
+        tick only seeds that clock, which is why the first pass lands one
+        interval later. The first passes against an archive that saturated
+        before decay existed retire at most ``max_evictions`` memories each,
+        spreading that cleanup over minutes.
+
+        Disable with ``CASCADE_MEMORY_DECAY_INTERVAL_SECONDS=0``. Returns
+        False when disabled, when the archive is disabled, or when the timer
+        is already running.
+        """
+        if self.memory_archive is None or self._memory_decay_timer_started:
+            return False
+        try:
+            interval = float(
+                os.getenv("CASCADE_MEMORY_DECAY_INTERVAL_SECONDS", "60"))
+        except ValueError:
+            interval = 60.0
+        if interval <= 0.0:
+            return False
+        interval = max(5.0, interval)
+        # One pass must not be able to retire the archive because the process
+        # was stalled: elapsed time is capped at ten intervals (never below a
+        # minute), and the next pass measures again rather than catching up.
+        max_elapsed = max(interval * 10.0, 60.0)
+        self._memory_decay_timer_started = True
+
+        def _tick():
+            previous = None
+            while not self._memory_decay_stop.wait(interval):
+                if self._closed:
+                    return
+                current = time.monotonic()
+                if previous is None:
+                    previous = current
+                    continue
+                elapsed = min(current - previous, max_elapsed)
+                previous = current
+                if elapsed <= 0.0:
+                    continue
+                self.run_memory_decay_pass(elapsed)
+
+        try:
+            threading.Thread(
+                target=_tick, daemon=True, name="memory-decay",
+            ).start()
+        except Exception:
+            self._memory_decay_timer_started = False
+            log.warning("Could not start memory decay timer")
+            return False
+        return True
+
+    def run_memory_decay_pass(self, elapsed_seconds: float) -> dict:
+        """Run one decay pass and record that the archive moved.
+
+        Separate from the timer so the pass can be exercised on demand, with
+        the elapsed time it is given rather than a wall clock of its own.
+
+        Only a retirement marks the state dirty. Lowered strengths are not
+        worth a full snapshot per pass: the next pass decays from whatever
+        strength it finds, so a restart that restores a slightly stale
+        strength is corrected by the following interval instead of replaying
+        the downtime, which the archive never measured.
+        """
+        if self.memory_archive is None:
+            return {}
+        result = self.memory_archive.expire_stale(
+            max(0.0, float(elapsed_seconds)) / 3600.0)
+        if result.get("evicted"):
+            # Retirements move state that no ingest path marks dirty, and the
+            # audit events they queued need the periodic handoff to see them.
+            self._mark_state_dirty()
+        return result
+
     def _sweep_stale_snapshot_temps(self,
                                    max_age_seconds: float = 3600.0) -> int:
         """Remove temp snapshots left behind by a killed process.
@@ -3954,6 +4056,12 @@ class CascadeBridge(LifecycleControls):
                     self.memory_archive._max_capacity, self._memory_max)
                 self.memory_archive._rejection_max = (
                     self.memory_archive._max_capacity * 2)
+                # from_dict() carries accounting, not policy: reapply the
+                # half-life this process was started with, or a restored
+                # archive silently falls back to the class default and the
+                # operator's retention target stops applying after a restart.
+                self.memory_archive.set_decay_half_life(
+                    self._memory_decay_half_life)
             # A restored archive inherits exactly the coverage its snapshot was
             # written with, so a restart does not immediately re-checkpoint a
             # prefix that is already on disk. It is measured from the snapshot
@@ -4058,6 +4166,7 @@ class CascadeBridge(LifecycleControls):
         self.enabled = False
         # Wake the verdict timer so it does not wait out its interval.
         self._verdict_poll_stop.set()
+        self._memory_decay_stop.set()
         for lock, timer_name in (
             (self._ledger_receipt_lock, "_ledger_receipt_retry_timer"),
             (self._ledger_memory_lock, "_ledger_memory_retry_timer"),
@@ -4107,6 +4216,19 @@ class CascadeBridge(LifecycleControls):
             self._llm_shed_target_expired_by_severity)
         stats["llm_dropped_dead_target_predispatch"] = (
             self._llm_dropped_dead_target_predispatch)
+        # Decay is the other half of the same bound: the doors refuse work the
+        # archive cannot outlive, and decay is what makes that lifetime finite.
+        # Counters only -- the strength distribution needs a full scan and
+        # lives in /memories/stats, while this map is scraped continuously.
+        archive = self.memory_archive
+        decay = archive.decay_counters() if archive else {}
+        stats["memory_decay_half_life_seconds"] = decay.get(
+            "decay_half_life_seconds")
+        stats["memory_decay_passes"] = decay.get("decay_passes")
+        stats["memory_decay_evictions_total"] = decay.get(
+            "decay_evictions_total")
+        stats["memory_decay_last_pass_at"] = decay.get("decay_last_pass_at")
+        stats["memory_residency_seconds"] = decay.get("residency_seconds")
         stats["llm_dropped_audit_unavailable"] = self._llm_dropped_audit_unavailable
         stats["llm_buffer_bytes"] = self._llm_buffer_bytes
         stats["llm_buffer_max_bytes"] = self._llm_max_buffer_bytes

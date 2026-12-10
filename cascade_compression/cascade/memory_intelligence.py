@@ -227,6 +227,15 @@ class DecayConfig:
     def set_rate(self, signal_type: str, rate: float) -> None:
         self._overrides[signal_type] = rate
 
+    def has_override(self, signal_type: str) -> bool:
+        """True when this type has an explicit rate rather than the default.
+
+        A scheduled decay pass reads the archive's half-life instead of the
+        default rate, which is orders of magnitude too slow to be a retention
+        policy. An override is a deliberate per-type decision, so it wins.
+        """
+        return signal_type in self._overrides
+
     def rate_for(self, signal_type: str) -> float:
         return self._overrides.get(signal_type, self._default)
 

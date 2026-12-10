@@ -122,6 +122,45 @@ Found by a 2026-11-17 review of the deployed instances. None of these are in
   tests: `tests/test_llm_admission_residency.py` (25; 5 fail with either bound
   removed, 1 with the median replaced by a mean, 1 with capacity evictions
   left unsampled, 1 with the door counters removed from `/stats`).
+- Retire spent memories on a clock, so capacity is a real bound. The two
+  admission bounds above treat the archive's residency as a fact; the roll
+  carrying them measured that the fact was broken. On cascade-aap
+  2026-12-10 17:08-17:15Z the archive could neither learn nor forget:
+  capacity eviction is strength-ordered (`heapq.nsmallest(key=strength)`) and
+  consolidation's boost is capped at 1.0, so 8,862 of 9,270 memories (95.6 %)
+  sat at exactly 1.000 and untouched for over a day, none of them ever
+  recalled, and none at all in the 60 s-10 min band. The only evictable
+  population was the freshly formed 0.1 layer, so a new memory lived 0.118 s
+  against a 41.3/s formation rate -- shorter than any recurrence interval, so
+  dedupe reinforcement could never rescue it -- and `linked memory evicted
+  before application (capacity)` was the normal outcome. Nothing scheduled
+  decay: `decay_all` and `decay_all_typed` were called only by tests,
+  consolidation only by `POST /consolidate`, and the configured default of
+  0.01/h needs 230 h to walk a saturated memory down to the 0.1 layer.
+  `MemoryArchive.expire_stale()` now decays every memory by the time that
+  actually elapsed since the previous pass and retires what falls below the
+  eviction threshold, batched at 1,000 per pass -- below capacity's own
+  1,024-per-admission eviction, so capacity stays the binding gate and decay
+  decides *which* memory capacity takes, which is now the oldest rather than
+  the newest. The bridge runs the pass on its own timer
+  (`CASCADE_MEMORY_DECAY_INTERVAL_SECONDS`, default 60, floor 5, 0 disables),
+  and the retention target is `CASCADE_MEMORY_DECAY_HALF_LIFE_SECONDS`
+  (default 300), read from the environment on every start and never restored
+  from a snapshot. The half-life is the whole policy: lifetime is
+  `half_life * log2(initial_strength / threshold)`, so an info-severity
+  memory (0.1) gets one half-life, a saturated survivor crosses 0.05 in about
+  1,290 s, and capacity must be sized from the same budget
+  (`capacity >= formation_rate * retention`) or the archive still discards
+  evidence the queue has not reached. An explicit per-type `DecayConfig` rate
+  outranks the half-life; the config *default* never does. A pass never
+  applies a restart's downtime as decay -- the archive never measured it --
+  and never removes a memory whose `evicted` audit event the buffer refuses:
+  that batch is deferred and reported instead. `/memories/stats` now reports
+  `decay_half_life_seconds`, `decay_rate_per_hour`, `decay_passes`,
+  `decay_last_pass_at`, `decay_evictions_total` and
+  `below_eviction_threshold`; `/stats` reports the policy and the measured
+  residency without scanning the archive. Regression tests:
+  `tests/test_memory_decay.py` (31). Suite: 1,804 passed / 3 skipped.
 
 ## 0.2.1rc1 - 2026-11-12
 
