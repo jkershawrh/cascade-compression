@@ -1796,7 +1796,7 @@ class CascadeBridge(LifecycleControls):
         with self._pending_memory_lock:
             self._pending_memory_ids.pop(signal_id, None)
 
-    def _llm_oldest_queue_age_seconds(self) -> float:
+    def _llm_buffered_oldest_age_seconds(self) -> float:
         with self._llm_queue_lock:
             timestamps = [
                 entry.get("_enqueued_at")
@@ -1813,6 +1813,28 @@ class CascadeBridge(LifecycleControls):
             )
         except (TypeError, ValueError):
             return 0.0
+
+    def _llm_oldest_queue_age_seconds(self) -> float:
+        """Age of the oldest classification work, RAM buffers and spool.
+
+        The RAM buffers are only a batch window: ``_dispatch_llm_batches``
+        slices a fixed batch out at a time, so during a backlog the buffers
+        are cleared and refilled while the spool holds the real head of the
+        queue. Reporting the RAM head alone understated the true age by
+        exactly the unsent remainder (measured 2026-12-14: reported 716 s vs
+        spool 1,108 s at ``CASCADE_LLM_BATCH=500``). The spool publishes its
+        oldest row's birth as a counter, so this stays O(1) and off the disk.
+        """
+        buffered = self._llm_buffered_oldest_age_seconds()
+        if self._durable_queue is None:
+            return buffered
+        try:
+            oldest_born = self._durable_queue.stats().get("oldest_born")
+        except Exception:  # noqa: BLE001 - a stat must never break the probe path
+            return buffered
+        if oldest_born is None:
+            return buffered
+        return max(buffered, max(0.0, time.time() - float(oldest_born)))
 
     def _compact_llm_content(self, content: Any) -> tuple:
         """Retain only bounded classification evidence in the async queue."""
@@ -4346,6 +4368,9 @@ class CascadeBridge(LifecycleControls):
                 key=lambda item: -item[1],
             )[:20]
         )
+        stats["llm_buffered_oldest_age_seconds"] = round(
+            self._llm_buffered_oldest_age_seconds(), 3,
+        )
         stats["llm_oldest_queue_age_seconds"] = round(
             self._llm_oldest_queue_age_seconds(), 3,
         )
@@ -4941,6 +4966,9 @@ class CascadeBridge(LifecycleControls):
             "normal_buffer_size": len(self._llm_buffer),
             "priority_buffer_size": len(self._llm_priority_buffer),
             "coalesced": self._llm_coalesced,
+            "buffered_oldest_age_seconds": round(
+                self._llm_buffered_oldest_age_seconds(), 3,
+            ),
             "oldest_queue_age_seconds": round(
                 self._llm_oldest_queue_age_seconds(), 3,
             ),

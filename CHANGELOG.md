@@ -190,6 +190,34 @@ Found by a 2026-11-17 review of the deployed instances. None of these are in
   Regression tests: 3 (2 in `tests/test_llm_admission_residency.py`, 1 in
   `tests/test_memory_decay.py`), each failing with the observation-start guard
   removed. Suite: 1,807 passed / 3 skipped.
+- Report the age of the oldest classification work, not the age of the RAM
+  window. `_llm_oldest_queue_age_seconds` read only the priority and normal
+  buffers, but dispatch slices a fixed batch out at a time
+  (`CASCADE_LLM_BATCH` x `CASCADE_LLM_THREADS`, 500 x 3 on cascade-aap), so
+  during a backlog the buffers are cleared and refilled around a full spool
+  and the reported head is whichever batch is loaded, not the queue's head.
+  Four samples on cascade-aap 2026-12-14 between 15:03Z and 15:57Z measured
+  reported against spool-head age of 716.1 vs 1,108.0 s, 469.9 vs 807.9 s
+  (the reported head covered 509 of 1,404 spooled rows), 541.9 vs 880.0 s,
+  and 853.1 vs 1,191.0 s. This is the operator's only view of backlog, and
+  it understated the wait by up to 6.5 minutes -- hiding exactly the
+  condition admission exists to refuse. `DurableQueue` now publishes
+  `oldest_born`: the writers that already recompute the pending totals take
+  `MIN(born)` in the same statement, the value is seeded at open, refreshed
+  after a sweep that deletes rows, and backed by a `work_born` index, so
+  `stats()` stays O(1) and disk-free (its 2026-12-09 exit-137 regression
+  test is extended to assert it never touches the connection). The index is
+  measured, not assumed: on a copy of the live cascade-k8s spool taken from
+  the running pod on 2026-12-14 (777 rows, 171,315,200 B, oldest row 728.8 s)
+  `MIN(born)` cost 0.156 ms median without it and 0.010 ms with it, and
+  opening the spool plus building the index took 10.7 ms. That query runs
+  under the write mutex on every ingress batch, so the scan was serialized
+  with every spool write. `/stats` reports
+  `llm_buffered_oldest_age_seconds` beside the corrected
+  `llm_oldest_queue_age_seconds`, and the LLM summary does the same. With no
+  spool there is no durable head and the buffered age is the answer,
+  unchanged. Regression tests: 6 in
+  `tests/test_queue_expiry_accounting.py`. Suite: 1,810 passed / 7 skipped.
 
 ## 0.2.1rc1 - 2026-11-12
 

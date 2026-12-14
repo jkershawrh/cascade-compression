@@ -397,6 +397,11 @@ class DurableQueue:
                 "id TEXT PRIMARY KEY, payload TEXT NOT NULL, "
                 "born REAL NOT NULL, size INTEGER NOT NULL)"
             )
+            # ``expire()`` filters by ``born``, ``restore()`` orders by it, and
+            # the head recompute after a sweep is a bare ``MIN(born)``. Each is
+            # an index probe with this; without it every one is a table scan.
+            self._db.execute(
+                "CREATE INDEX IF NOT EXISTS work_born ON work(born)")
             self._db.execute(
                 "CREATE TABLE IF NOT EXISTS counters ("
                 "name TEXT PRIMARY KEY, value INTEGER NOT NULL)"
@@ -411,11 +416,12 @@ class DurableQueue:
             # Live counters, seeded once at open and maintained by the writers
             # that change the table. ``stats()`` is on the liveness path, so it
             # must not scan; see its docstring for the incident this fixes.
-            count, size = self._db.execute(
-                "SELECT COUNT(*), COALESCE(SUM(size),0) FROM work"
+            count, size, oldest = self._db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(size),0), MIN(born) FROM work"
             ).fetchone()
             self._pending_entries = int(count)
             self._pending_bytes = int(size)
+            self._oldest_born = oldest
             self._counters_cache = dict(
                 self._db.execute("SELECT name,value FROM counters"))
         except Exception:
@@ -435,6 +441,15 @@ class DurableQueue:
         updated[name] = updated.get(name, 0) + amount
         self._counters_cache = updated
 
+    def _recompute_oldest_locked(self):
+        """Re-read the oldest row's birth after a writer changed ``work``.
+
+        Uses ``work_born`` so this is a single index probe, not a table scan.
+        Callers already hold ``_mutex``.
+        """
+        self._oldest_born = self._db.execute(
+            "SELECT MIN(born) FROM work").fetchone()[0]
+
     def expire(self, *, protected=()) -> set:
         """Delete TTL-expired rows and return their identifiers."""
         with self._mutex, self._db:
@@ -448,6 +463,10 @@ class DurableQueue:
                 self._pending_entries = max(0, self._pending_entries - len(expired))
                 self._pending_bytes = max(0, self._pending_bytes - sum(expired.values()))
                 self._count("expired", len(expired))
+                # The swept set can include the row the age is measured from;
+                # a stale birth would freeze queue age at a deleted entry.
+                # One indexed probe, and only on sweeps that deleted rows.
+                self._recompute_oldest_locked()
             return set(expired)
 
     def apply(self, changes: dict) -> bool:
@@ -475,8 +494,8 @@ class DurableQueue:
                         "payload=excluded.payload,size=excluded.size",
                         (identifier, payload, parsed.timestamp(), size),
                     )
-                count, size = self._db.execute(
-                    "SELECT COUNT(*), COALESCE(SUM(size),0) FROM work"
+                count, size, oldest = self._db.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(size),0), MIN(born) FROM work"
                 ).fetchone()
                 if count > self.max_entries or size > self.max_bytes:
                     raise ValueError("spool capacity exceeded")
@@ -484,6 +503,7 @@ class DurableQueue:
             # stats() never has to scan for them.
             self._pending_entries = int(count)
             self._pending_bytes = int(size)
+            self._oldest_born = oldest
             self.healthy = True
             return True
         except (sqlite3.Error, ValueError, TypeError, KeyError):
@@ -534,6 +554,7 @@ class DurableQueue:
         return {"enabled": True, "healthy": self.healthy,
                 "pending_entries": self._pending_entries,
                 "payload_bytes": self._pending_bytes,
+                "oldest_born": self._oldest_born,
                 "write_failures": self.failures,
                 "ttl_seconds": self.ttl_seconds,
                 "max_entries": self.max_entries, "max_bytes": self.max_bytes,
@@ -546,15 +567,17 @@ class DurableQueue:
         scan ``stats()`` performs at open, and it takes the write mutex.
         """
         with self._mutex:
-            count, size = self._db.execute(
-                "SELECT COUNT(*), COALESCE(SUM(size),0) FROM work"
+            count, size, oldest = self._db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(size),0), MIN(born) FROM work"
             ).fetchone()
             self._pending_entries = int(count)
             self._pending_bytes = int(size)
+            self._oldest_born = oldest
             self._counters_cache = dict(
                 self._db.execute("SELECT name,value FROM counters"))
             return {"pending_entries": self._pending_entries,
                     "payload_bytes": self._pending_bytes,
+                    "oldest_born": self._oldest_born,
                     "counters": dict(self._counters_cache)}
 
     def close(self):

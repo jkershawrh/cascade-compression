@@ -17,6 +17,7 @@ under-report exactly those drops.
 
 import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -142,5 +143,148 @@ def test_inflight_work_is_protected_from_expiry(spooled):
         assert "llm_expired" not in bridge.get_stats() or \
             bridge.get_stats()["llm_expired"] == 0
         assert bridge._classifier_inflight[entry["_work_id"]] is entry
+    finally:
+        bridge.close()
+
+
+def set_born(path, seconds_ago):
+    """Pin every spooled row's birth to a known age."""
+    with sqlite3.connect(str(path)) as db:
+        db.execute("UPDATE work SET born = ?", (time.time() - seconds_ago,))
+
+
+def test_oldest_born_is_absent_until_work_is_spooled(spooled):
+    """An empty spool has no head, so the age is a defined zero, not a guess."""
+    bridge = CascadeBridge()
+    try:
+        assert bridge._durable_queue.stats()["oldest_born"] is None
+        assert bridge._llm_oldest_queue_age_seconds() == 0.0
+
+        bridge._enqueue_llm_signals(distinct(1))
+
+        born = bridge._durable_queue.stats()["oldest_born"]
+        assert born is not None
+        assert 0 <= time.time() - born < 60
+    finally:
+        bridge.close()
+
+
+def test_oldest_born_is_the_head_and_upserts_keep_their_age(spooled):
+    """Re-writing a row must not reset the clock the queue age is read from."""
+    bridge = CascadeBridge()
+    try:
+        bridge._enqueue_llm_signals(distinct(1))
+        set_born(spooled / "work.sqlite3", 600)
+        bridge._durable_queue.recount()
+        born = bridge._durable_queue.stats()["oldest_born"]
+
+        # A second, newer entry must not displace the older head.
+        bridge._enqueue_llm_signals(distinct(1))
+        assert bridge._durable_queue.stats()["oldest_born"] == born
+        assert bridge._llm_oldest_queue_age_seconds() >= 590
+    finally:
+        bridge.close()
+
+
+def test_oldest_born_advances_when_the_head_expires(spooled):
+    """A stale age must not outlive the row it was measured from."""
+    bridge = CascadeBridge()
+    try:
+        bridge._enqueue_llm_signals(distinct(1))
+        set_born(spooled / "work.sqlite3", 900)
+        bridge._durable_queue.recount()
+        assert bridge._durable_queue.stats()["oldest_born"] is not None
+
+        backdate(spooled / "work.sqlite3", 7200)
+        expire(bridge)
+
+        assert bridge._durable_queue.stats()["oldest_born"] is None
+        assert bridge._llm_oldest_queue_age_seconds() == 0.0
+
+        # Reuse after the sweep still reports a real head.
+        bridge._enqueue_llm_signals(distinct(1))
+        assert bridge._durable_queue.stats()["oldest_born"] is not None
+    finally:
+        bridge.close()
+
+
+def test_queue_age_reads_the_spool_head_not_the_ram_window(spooled):
+    """Batch slice-out empties the RAM buffers while the spool still waits.
+
+    The deployed dispatcher removes a fixed batch at a time, so during a
+    backlog the buffers are cleared and refilled around a full spool. The
+    reported age must come from the spool's head, or it resets to the current
+    batch and understates the wait by the unsent remainder.
+    """
+    bridge = CascadeBridge()
+    try:
+        bridge._enqueue_llm_signals(distinct(1))
+        set_born(spooled / "work.sqlite3", 900)
+        bridge._durable_queue.recount()
+
+        # Simulate the dispatcher having sliced this batch out of RAM.
+        with bridge._llm_queue_lock:
+            bridge._llm_buffer = []
+            bridge._llm_buffer_bytes = 0
+            bridge._rebuild_llm_coalesce_index_locked()
+
+        assert bridge._llm_buffered_oldest_age_seconds() == 0.0
+        assert bridge._llm_oldest_queue_age_seconds() >= 890
+        stats = bridge.get_stats()
+        assert stats["llm_oldest_queue_age_seconds"] >= 890
+        assert stats["llm_buffered_oldest_age_seconds"] == 0.0
+        summary = bridge.get_llm_summary()
+        assert summary["oldest_queue_age_seconds"] >= 890
+        assert summary["buffered_oldest_age_seconds"] == 0.0
+    finally:
+        bridge.close()
+
+
+def test_queue_age_falls_back_to_the_buffer_without_a_spool(tmp_path, monkeypatch):
+    """Without a spool there is no durable head, so the buffer is the queue."""
+    monkeypatch.setenv("CASCADE_STATE_FILE", str(tmp_path / "state.json"))
+    monkeypatch.setenv("CASCADE_LEDGER_URL", "")
+    monkeypatch.delenv("CASCADE_LLM_QUEUE_FILE", raising=False)
+
+    bridge = CascadeBridge()
+    try:
+        bridge._enqueue_llm_signals([make_signal()])
+        bridge._llm_buffer[0]["_enqueued_at"] = (
+            datetime.now(timezone.utc) - timedelta(seconds=600)
+        ).isoformat()
+
+        assert bridge._durable_queue is None
+        assert 590 <= bridge._llm_oldest_queue_age_seconds() <= 700
+        assert abs(bridge._llm_oldest_queue_age_seconds()
+                   - bridge._llm_buffered_oldest_age_seconds()) < 0.1
+    finally:
+        bridge.close()
+
+
+def test_queue_stats_never_reads_the_database(spooled):
+    """``stats()`` is on the liveness path and must stay memory-only.
+
+    The 2026-12-09 exit-137 restart came from this method scanning SQLite
+    under the write mutex. The new head field is published by the writers,
+    so a probe must not open the file even to read one row.
+    """
+    bridge = CascadeBridge()
+    try:
+        bridge._enqueue_llm_signals(distinct(1))
+        queue = bridge._durable_queue
+
+        class NoDatabase:
+            def __getattr__(self, name):
+                raise AssertionError(f"stats() touched the database: {name}")
+
+        original = queue._db
+        queue._db = NoDatabase()
+        try:
+            snapshot = queue.stats()
+            assert snapshot["pending_entries"] == 1
+            assert snapshot["oldest_born"] is not None
+            assert bridge.get_stats()["llm_oldest_queue_age_seconds"] >= 0
+        finally:
+            queue._db = original
     finally:
         bridge.close()
