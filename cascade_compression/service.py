@@ -103,6 +103,9 @@ async def lifespan(app: FastAPI):
     # lowers a strength, capacity eviction can only pick the fresh weakest
     # layer, and every classification completes after its target is gone.
     _bridge.start_memory_decay_timer()
+    # Critical/high work discarded before dispatch is a real loss, and it used
+    # to exist only as an in-process counter. Bounded to 200 receipts an hour.
+    _bridge.start_queue_drop_receipt_timer()
     _memory_digest = digest_from_env()
     if _memory_archive:
         # Newly federated memories spool durably for the hourly digest.
@@ -343,6 +346,23 @@ def stats():
         "llm": _bridge.get_llm_summary(),
         "activated_agents": list(_bridge._activated_types),
         "promotion_log": _bridge.get_promotion_log(20),
+    }
+
+
+@app.get("/routes")
+def routes():
+    """Route ledger for the running instance.
+
+    The routes partition every processed signal, so ``partition.complete``
+    being false names a gap rather than hiding it. Previously the ledger was
+    only reachable through the CLI export, which meant a live instance could
+    not be asked where its signals went.
+    """
+    if not _bridge or not _bridge.enabled:
+        return {"status": "not_ready"}
+    return {
+        "routes": _bridge.get_route_ledger(),
+        "partition": _bridge.get_route_partition(),
     }
 
 

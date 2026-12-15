@@ -218,6 +218,38 @@ Found by a 2026-11-17 review of the deployed instances. None of these are in
   spool there is no durable head and the buffered age is the answer,
   unchanged. Regression tests: 6 in
   `tests/test_queue_expiry_accounting.py`. Suite: 1,810 passed / 7 skipped.
+- Serve the route ledger from the running instance (`GET /routes`), with the
+  partition check beside it. `get_route_ledger()` existed, but only the CLI
+  export could reach it, so a live instance could not be asked where its own
+  signals went -- the first question an operator has while reading the
+  funnel. The response carries `routes` and `partition`; `partition.complete`
+  goes false as soon as a signal was processed and no route recorded it, so a
+  shortfall is named instead of rounded away, and `scope` names the base
+  (`since_process_start`): `signals_processed` and the route counts both start
+  at zero with the process and neither is restored from a snapshot, so a
+  restart cannot manufacture a gap and a gap cannot be blamed on one.
+- Report discarded critical/high work as a bounded, redacted ledger receipt
+  (`queue.drop.v1`). The pre-dispatch purge discards critical/high work along
+  with everything else -- cascade-aap, measured 2026-12-14T16:32Z over 3.7
+  days since pod start, dropped 2,313,310 members there, and the severity
+  counters across every drop path named 47,737 critical and 3,336 high -- and
+  that loss existed only as counters inside the process. The drop path runs
+  inside every dispatch loop holding the queue lock, so it may only add
+  integers: a timer owns the write, at most one receipt per
+  `CASCADE_QUEUE_DROP_RECEIPT_INTERVAL_SECONDS` (floor 18 s, 200 an hour, and
+  the environment may only lengthen it). The body is counts only -- no signal
+  ids, payloads, labels or namespaces -- a fixed set of keys that cannot grow
+  with the drop rate. A failed delivery restores the window rather than
+  discarding it, and a receipt that cannot be sent keeps climbing in
+  `queue_drop_receipt_pending_members` instead of disappearing. `/stats`
+  reports `queue_drop_receipts_sent`, `queue_drop_receipts_failed` and
+  `queue_drop_receipt_pending_members`; at most one interval of drops is
+  unrecorded at a roll, so read `queue_drop_receipt_pending_members` before
+  restarting an instance. The channel's counters are per-process: a rising
+  `queue_drop_receipts_failed` is a live delivery failure, and a value that
+  drops to zero is a restart rather than a recovery. 15 regression tests in
+  `tests/test_route_partition_and_queue_drop_receipt.py`. Suite: 1,825 passed
+  / 7 skipped.
 
 ## 0.2.1rc1 - 2026-11-12
 

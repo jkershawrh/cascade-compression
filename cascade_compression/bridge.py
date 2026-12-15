@@ -151,6 +151,9 @@ class CascadeBridge(LifecycleControls):
         result = bridge.process(signals)
     """
 
+    # One receipt per 18 s is the 200/hour ceiling on the queue-drop channel.
+    QUEUE_DROP_RECEIPT_MIN_INTERVAL_SECONDS = 18.0
+
     def __init__(
         self,
         llm_url: str = "",
@@ -513,6 +516,23 @@ class CascadeBridge(LifecycleControls):
 
         self._llm_dropped = 0
         self._llm_dropped_by_severity: Dict[str, int] = defaultdict(int)
+        # Queue-drop receipts. The pre-dispatch purge discards critical/high
+        # work too, and until now that loss existed only as a counter inside
+        # this process. A receipt makes it auditable, but the drop path runs
+        # inside every dispatch loop holding the queue lock, so that path may
+        # only bump integers: a timer owns the ledger write, and the interval
+        # is a hard ceiling on the rate (see start_queue_drop_receipt_timer).
+        self._queue_drop_stop = threading.Event()
+        self._queue_drop_timer_started = False
+        self._queue_drop_receipt_lock = threading.Lock()
+        self._queue_drop_receipt_sent = 0
+        self._queue_drop_receipt_failed = 0
+        self._queue_drop_receipt_last_at = ""
+        self._queue_drop_receipt_last_error = ""
+        self._queue_drop_window: Dict[str, object] = {
+            "entries": 0, "members": 0, "by_severity": {}, "started": None,
+            "reason": "",
+        }
         # Results whose linked memory was capacity-evicted before application.
         # Per-process: this is a live loss rate, not a restored ledger.
         self._llm_dropped_target_evicted = 0
@@ -1298,6 +1318,27 @@ class CascadeBridge(LifecycleControls):
             return accepted and spooled
         return spooled
 
+    def _accumulate_queue_drop_receipt(
+        self, entries: int, members: int, by_severity: dict, *, reason: str,
+    ) -> None:
+        """Add discarded critical/high work to the next receipt window.
+
+        Called from the drop path while the queue lock is already held, so it
+        may only touch integers. Returns without recording when no ledger is
+        configured: a window nothing will ever read is not worth a lock.
+        """
+        if not self._ledger_url or members <= 0:
+            return
+        window = self._queue_drop_window
+        if window["started"] is None:
+            window["started"] = time.monotonic()
+            window["reason"] = reason
+        window["entries"] = int(window["entries"]) + entries
+        window["members"] = int(window["members"]) + members
+        recorded = window["by_severity"]
+        for severity, count in by_severity.items():
+            recorded[severity] = recorded.get(severity, 0) + count
+
     def _drop_dead_targets_locked(self, batch: list) -> list:
         """Resolve entries whose linked memories were already evicted.
 
@@ -1342,9 +1383,24 @@ class CascadeBridge(LifecycleControls):
             # close against ``enqueued``.
             self._llm_accounting_dropped += members
             self._llm_dropped += len(dead)
+            # Severity is read once here: the same pass decides the aggregate
+            # counter and the receipt window, so a drop can never be counted
+            # in one of them and missing from the other.
+            receipt_entries = 0
+            receipt_members = 0
+            receipt_by_severity: Dict[str, int] = {}
             for entry in dead:
-                self._llm_dropped_by_severity[
-                    entry.get("severity", "unknown")] += 1
+                severity = entry.get("severity", "unknown")
+                self._llm_dropped_by_severity[severity] += 1
+                if severity in {"critical", "high"}:
+                    receipt_entries += 1
+                    receipt_members += len(entry.get("_memory_ids") or {})
+                    receipt_by_severity[severity] = (
+                        receipt_by_severity.get(severity, 0) + 1)
+            self._accumulate_queue_drop_receipt(
+                receipt_entries, receipt_members, receipt_by_severity,
+                reason="dead_predispatch",
+            )
             self._llm_dropped_target_evicted += members
             self._llm_dropped_dead_target_predispatch += members
             # This can fire once per dispatch loop, and on cascade-aap it
@@ -3672,6 +3728,132 @@ class CascadeBridge(LifecycleControls):
             return False
         return True
 
+    def flush_queue_drop_receipt(self) -> bool:
+        """Emit one receipt for the critical/high work dropped since the last.
+
+        Returns True only when a receipt was delivered. An empty window is not
+        a failure and an unset ledger means nothing to deliver, so neither
+        counts against the caller. Never raises: a report about lost work must
+        not be able to interrupt dispatch.
+        """
+        if not self._ledger_url:
+            return False
+        with self._llm_queue_lock:
+            window = self._queue_drop_window
+            if not int(window["members"]):
+                return False
+            started = window["started"]
+            receipt = {
+                "reason": window["reason"] or "dead_predispatch",
+                "window_seconds": (
+                    time.monotonic() - started) if started is not None else 0.0,
+                "dropped_entries": int(window["entries"]),
+                "dropped_members": int(window["members"]),
+                "dropped_by_severity": dict(window["by_severity"]),
+                # The instance's own total, so a reader can place this window
+                # inside the run instead of dividing across restarts.
+                "cumulative_members": self._llm_dropped_dead_target_predispatch,
+            }
+            self._queue_drop_window = {
+                "entries": 0, "members": 0, "by_severity": {}, "started": None,
+                "reason": "",
+            }
+        delivered = False
+        try:
+            from .integrations.ledger import build_queue_drop_entry, post_entry
+            entry = build_queue_drop_entry(receipt, self.domain)
+            delivered = post_entry(self._ledger_url, self._ledger_token, entry)
+        except Exception as exc:  # noqa: BLE001 - receipts never fail dispatch
+            self._queue_drop_receipt_last_error = str(exc)[:120]
+            log.debug("Queue drop receipt failed: %s", self._queue_drop_receipt_last_error)
+        if not delivered:
+            # Put the window back rather than dropping it: the counts are a
+            # fixed set of keys, so retrying cannot grow this, and a receipt
+            # for lost work that vanishes when delivery fails is exactly the
+            # blind spot this channel exists to close. `pending_members`
+            # climbing while `sent` stays flat is the loud failure.
+            try:
+                with self._llm_queue_lock:
+                    window = self._queue_drop_window
+                    if window["started"] is None:
+                        window["started"] = time.monotonic() - float(
+                            receipt["window_seconds"])
+                        window["reason"] = receipt["reason"]
+                    window["entries"] = int(window["entries"]) + int(
+                        receipt["dropped_entries"])
+                    window["members"] = int(window["members"]) + int(
+                        receipt["dropped_members"])
+                    restored = window["by_severity"]
+                    for severity, count in receipt["dropped_by_severity"].items():
+                        restored[severity] = restored.get(severity, 0) + count
+            except Exception as exc:  # noqa: BLE001 - the counter still records
+                # The window is already cleared, so this is the one path where
+                # counts can be lost. `failed` says so, and the warning names
+                # it; the alternative was letting the exception end the timer.
+                self._queue_drop_receipt_last_error = (
+                    f"restore failed: {str(exc)[:100]}")
+                log.warning(
+                    "Queue drop receipt restore failed; window lost: %s",
+                    str(exc)[:80])
+        with self._queue_drop_receipt_lock:
+            if delivered:
+                self._queue_drop_receipt_sent += 1
+                self._queue_drop_receipt_last_at = datetime.now(
+                    timezone.utc).isoformat()
+            else:
+                self._queue_drop_receipt_failed += 1
+        return delivered
+
+    def _queue_drop_receipt_interval(self) -> float:
+        """Seconds between receipts, never shorter than the rate ceiling.
+
+        The environment may only lengthen the interval: a shorter one would
+        raise a cap that exists to keep a loss channel from becoming traffic.
+        """
+        minimum = self.QUEUE_DROP_RECEIPT_MIN_INTERVAL_SECONDS
+        try:
+            interval = float(os.getenv(
+                "CASCADE_QUEUE_DROP_RECEIPT_INTERVAL_SECONDS", str(minimum)))
+        except ValueError:
+            interval = minimum
+        return max(minimum, interval)
+
+    def start_queue_drop_receipt_timer(self) -> bool:
+        """Report discarded critical/high work on a bounded clock.
+
+        One receipt per 18 s is 200 an hour; see
+        ``_queue_drop_receipt_interval`` for why the ceiling holds.
+
+        The counters this drives are per-process. A rising
+        ``queue_drop_receipts_failed`` is this process failing to report loss;
+        a value that drops to zero is a restart, not a recovery.
+
+        Returns False when no ledger is configured or the timer is running.
+        """
+        if not self._ledger_url or self._queue_drop_timer_started:
+            return False
+        interval = self._queue_drop_receipt_interval()
+        self._queue_drop_timer_started = True
+
+        def _tick():
+            while not self._queue_drop_stop.wait(interval):
+                if self._closed:
+                    return
+                try:
+                    self.flush_queue_drop_receipt()
+                except Exception as exc:  # noqa: BLE001 - timer must survive
+                    log.debug("Queue drop receipt tick failed: %s", str(exc)[:80])
+
+        try:
+            threading.Thread(
+                target=_tick, daemon=True, name="queue-drop-receipt",
+            ).start()
+        except Exception:
+            self._queue_drop_timer_started = False
+            log.warning("Could not start queue drop receipt timer")
+            return False
+        return True
+
     def run_memory_decay_pass(self, elapsed_seconds: float) -> dict:
         """Run one decay pass and record that the archive moved.
 
@@ -4283,6 +4465,7 @@ class CascadeBridge(LifecycleControls):
         # Wake the verdict timer so it does not wait out its interval.
         self._verdict_poll_stop.set()
         self._memory_decay_stop.set()
+        self._queue_drop_stop.set()
         for lock, timer_name in (
             (self._ledger_receipt_lock, "_ledger_receipt_retry_timer"),
             (self._ledger_memory_lock, "_ledger_memory_retry_timer"),
@@ -4333,6 +4516,14 @@ class CascadeBridge(LifecycleControls):
         stats["llm_dropped"] = self._llm_dropped
         stats["llm_dropped_by_severity"] = dict(self._llm_dropped_by_severity)
         stats["llm_dropped_target_evicted"] = self._llm_dropped_target_evicted
+        # The receipt channel reports itself: a cap that silently stops sending
+        # would be the same blind spot it was built to close.
+        stats["queue_drop_receipts_sent"] = self._queue_drop_receipt_sent
+        stats["queue_drop_receipts_failed"] = self._queue_drop_receipt_failed
+        stats["queue_drop_receipt_pending_members"] = int(
+            self._queue_drop_window["members"])
+        stats["queue_drop_receipt_last_at"] = self._queue_drop_receipt_last_at
+        stats["queue_drop_receipt_last_error"] = self._queue_drop_receipt_last_error
         # The two admission doors. Their effect is a decision about work that
         # was never dispatched, so it is invisible in `llm_dropped` alone --
         # and a door that cannot be read cannot be held to account.
@@ -4751,6 +4942,36 @@ class CascadeBridge(LifecycleControls):
                     "inference_cost_usd": None,
                 })
         return routes
+
+    def get_route_partition(self) -> dict:
+        """The route ledger with the check a reader needs to trust it.
+
+        ``get_route_ledger()`` was reachable only from the CLI export, so a
+        running instance never showed which route its own signals took. Serving
+        it is only useful if a gap stays visible: the routes are supposed to
+        partition the processed population, and a shortfall names a route the
+        ledger does not account for instead of rounding it away.
+
+        ``complete`` is sampled, not atomic: ``process()`` counts the input
+        before it records the routes for it, so a read landing inside that
+        handful of instructions reports a one-request gap that the next read
+        does not. Treat ``complete: false`` as meaningful only when it persists
+        across reads.
+        """
+        routes = self.get_route_ledger()
+        routed = sum(route["signal_count"] for route in routes)
+        processed = self.stats.signals_processed
+        return {
+            # Both counters start at zero with the process and are not restored
+            # from a snapshot, so the two sides of this subtraction always share
+            # a base: a restart cannot manufacture a gap, and a gap cannot be
+            # explained away as one.
+            "scope": "since_process_start",
+            "processed": processed,
+            "routed": routed,
+            "unaccounted": processed - routed,
+            "complete": routed == processed,
+        }
 
     # -- Meta-cascade: self-monitoring -----------------------------------------
 

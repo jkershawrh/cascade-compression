@@ -147,6 +147,52 @@ def build_decision_entries(
     return entries
 
 
+QUEUE_DROP_ENTRY_TYPE = "queue.drop.v1"
+
+
+def build_queue_drop_entry(receipt: Dict, domain: str) -> Dict:
+    """Build a redacted aggregate receipt for queued work that never dispatched.
+
+    Counts only: no signal ids, no payload, no labels, no namespaces. The drop
+    reasons are the bridge's own vocabulary, so the body cannot carry source
+    content even by accident.
+
+    Bounded by construction: the body has a fixed set of keys, so its size does
+    not grow with the drop rate, and the caller is responsible for the rate cap
+    (one receipt per interval). ``cumulative_members`` is the instance's own
+    monotonic total, which lets a reader place the window in the run rather
+    than dividing far-apart windows.
+    """
+    system_id = f"cascade-{domain}"
+    body = {
+        "system_id": system_id,
+        "domain": domain,
+        "reason": str(receipt.get("reason") or ""),
+        "window_seconds": round(float(receipt.get("window_seconds") or 0.0), 3),
+        "dropped_entries": int(receipt.get("dropped_entries") or 0),
+        "dropped_members": int(receipt.get("dropped_members") or 0),
+        "dropped_by_severity": {
+            str(severity): int(count)
+            for severity, count in (receipt.get("dropped_by_severity") or {}).items()
+        },
+        "cumulative_members": int(receipt.get("cumulative_members") or 0),
+    }
+    content = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    correlation_id = str(uuid4())
+    return {
+        "entry_type": QUEUE_DROP_ENTRY_TYPE,
+        "agent_id": system_id,
+        "content": content,
+        "content_type": "application/json",
+        "source_id": system_id,
+        "correlation_id": correlation_id,
+        "idempotency_key": hashlib.sha256(
+            f"{QUEUE_DROP_ENTRY_TYPE}\0{correlation_id}".encode()
+        ).hexdigest(),
+        "input_hash": hashlib.sha256(content.encode()).hexdigest(),
+    }
+
+
 def write_promotion_event(
     ledger_url: str,
     ledger_token: str,
