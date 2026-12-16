@@ -46,6 +46,11 @@ log = logging.getLogger(__name__)
 _PROMOTION_MIN_SAMPLES = 200
 _PROMOTION_ALLOWED_IMPORTANT = 0
 
+# How often the dispatch loop compares the spool's rows against the work this
+# process can still reach. The read is a table scan, so it does not belong in
+# ``stats()``; see ``_audit_spool_ownership_locked``.
+SPOOL_OWNERSHIP_AUDIT_INTERVAL_SECONDS = 60.0
+
 _BUILTIN_AGENT_NAMES = frozenset({
     "deduplicate", "transient_suppressor", "severity_gate",
     "pattern_classifier", "threshold_classifier", "trend_detector",
@@ -748,6 +753,11 @@ class CascadeBridge(LifecycleControls):
         # books the difference, never the whole row again.
         self._durable_recovered_accounted: dict = {}
         self._accounting_restored_from_snapshot = False
+        # Result of the spool ownership audit. Replaced whole under the queue
+        # lock and read without it, so ``stats()`` never takes the lock; empty
+        # until the first audit. See ``_audit_spool_ownership_locked``.
+        self._spool_audit: Dict[str, Any] = {}
+        self._spool_audit_at = None
         # Set when a snapshot written without a work spool is adopted by a
         # process that now has one; the retained completions resume from the
         # snapshot rather than from spool rows.
@@ -1457,6 +1467,13 @@ class CascadeBridge(LifecycleControls):
                         self._durable_queue.failures += 1
                     log.error("Durable classification queue expiry failed; dispatch paused")
                     return
+                if (self._spool_audit_at is None
+                        or time.monotonic() - self._spool_audit_at
+                        >= SPOOL_OWNERSHIP_AUDIT_INTERVAL_SECONDS):
+                    # After the flush and the sweep, so the audit sees the
+                    # spool as it now stands, and throttled because it reads
+                    # the table rather than the counters.
+                    self._audit_spool_ownership_locked()
                 if not self._llm_priority_buffer and not self._llm_buffer:
                     return
                 with self._llm_lock:
@@ -1891,6 +1908,94 @@ class CascadeBridge(LifecycleControls):
         if oldest_born is None:
             return buffered
         return max(buffered, max(0.0, time.time() - float(oldest_born)))
+
+    def audit_spool_ownership(self) -> dict:
+        """Run the spool ownership audit now and return its result."""
+        with self._llm_queue_lock:
+            return dict(self._audit_spool_ownership_locked())
+
+    def _audit_spool_ownership_locked(self) -> dict:
+        """Compare the spool's rows against the work this process can reach.
+
+        A spool row exists only so dispatch can pick it up. Every row must
+        therefore be reachable from the RAM queues, an in-flight or executing
+        batch, a completion/ack marker, a staged spool change, or the boot
+        restore set. A row outside all of them can never be dispatched and
+        will not be deleted before its TTL: it is unowned, and repair is
+        somebody else's decision.
+
+        This reports and never reaps. The ownership sets are derived, so a
+        missing owner would make real work look unowned; a report can be wrong
+        without losing anything, a reap cannot. Observed on cascade-aap
+        2026-12-16: one row born 2026-12-15T21:11:14Z was absent from every
+        set above, so ``llm_oldest_queue_age_seconds`` read 58,596 s against a
+        real backlog of ~32 min for a whole day.
+
+        ``_durable_persisted_ids`` is deliberately not an owner. It is the
+        process's claim about what is on disk, and a row that is on disk while
+        the claim says otherwise is exactly the case worth seeing.
+        """
+        self._spool_audit_at = time.monotonic()
+        if self._durable_queue is None:
+            self._spool_audit = {"enabled": False}
+            return self._spool_audit
+        try:
+            rows = self._durable_queue.audit_rows()
+        except Exception as exc:  # noqa: BLE001 - a failed audit is not a clean one
+            self._spool_audit = {
+                "enabled": True, "rows": None, "owned_rows": None,
+                "unowned_rows": None, "unowned_bytes": None,
+                "unowned_oldest_age_seconds": None, "unowned_sample": [],
+                "checked_at": datetime.now(timezone.utc).isoformat(),
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            log.warning(
+                "Classification spool ownership audit failed: %s",
+                str(exc)[:80])
+            return self._spool_audit
+
+        owned = set()
+        for entry in self._llm_priority_buffer + self._llm_buffer:
+            identifier = entry.get("_work_id")
+            if identifier:
+                owned.add(str(identifier))
+        for collection in (self._classifier_inflight,
+                           self._executing_work_ids,
+                           self._completion_pending,
+                           self._completion_ack,
+                           self._durable_dirty):
+            owned.update(str(identifier) for identifier in collection)
+        for entry in self._durable_staged_entries:
+            identifier = entry.get("_work_id")
+            if identifier:
+                owned.add(str(identifier))
+
+        unowned = [row for row in rows if row[0] not in owned]
+        now = time.time()
+        self._spool_audit = {
+            "enabled": True,
+            "rows": len(rows),
+            "owned_rows": len(rows) - len(unowned),
+            "unowned_rows": len(unowned),
+            "unowned_bytes": sum(row[2] for row in unowned),
+            "unowned_oldest_age_seconds": (
+                round(max(0.0, now - min(row[1] for row in unowned)), 3)
+                if unowned else 0.0),
+            "unowned_sample": [row[0] for row in unowned[:5]],
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if unowned:
+            # Once per audit interval, and it names what the process cannot
+            # reach, because the counters cannot: ``pending_entries`` counts
+            # these rows as backlog, and no queue age or depth reflects that
+            # they will never move.
+            log.warning(
+                "Classification spool holds %d unowned row(s) (%d B, oldest "
+                "%.1f s): not reachable from any queue, marker, or snapshot, "
+                "so only TTL will retire them",
+                len(unowned), self._spool_audit["unowned_bytes"],
+                self._spool_audit["unowned_oldest_age_seconds"])
+        return self._spool_audit
 
     def _compact_llm_content(self, content: Any) -> tuple:
         """Retain only bounded classification evidence in the async queue."""
@@ -4564,6 +4669,24 @@ class CascadeBridge(LifecycleControls):
         )
         stats["llm_oldest_queue_age_seconds"] = round(
             self._llm_oldest_queue_age_seconds(), 3,
+        )
+        # Reported from the last ownership audit, never computed here: the
+        # audit reads the spool table, and ``stats()`` is on the probe path.
+        # ``None`` until an audit has run, and after one that failed, so an
+        # unread spool never presents itself as a clean one.
+        audit = dict(self._spool_audit) if self._spool_audit else {}
+        stats["spool_rows"] = audit.get("rows")
+        stats["spool_owned_rows"] = audit.get("owned_rows")
+        stats["spool_unowned_rows"] = audit.get("unowned_rows")
+        stats["spool_unowned_bytes"] = audit.get("unowned_bytes")
+        stats["spool_unowned_oldest_age_seconds"] = audit.get(
+            "unowned_oldest_age_seconds")
+        stats["spool_unowned_sample"] = list(audit.get("unowned_sample") or [])
+        stats["spool_audit_checked_at"] = audit.get("checked_at")
+        stats["spool_audit_error"] = audit.get("error")
+        stats["spool_audit_age_seconds"] = (
+            round(time.monotonic() - self._spool_audit_at, 3)
+            if self._spool_audit_at is not None else None
         )
         stats["llm_inflight"] = self._llm_inflight
         stats["llm_peak_inflight"] = self._llm_peak_inflight

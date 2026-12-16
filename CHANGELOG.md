@@ -250,6 +250,30 @@ Found by a 2026-11-17 review of the deployed instances. None of these are in
   drops to zero is a restart rather than a recovery. 15 regression tests in
   `tests/test_route_partition_and_queue_drop_receipt.py`. Suite: 1,825 passed
   / 7 skipped.
+- Audit the classification spool for rows nothing in the process can reach.
+  A row exists in `work` only so dispatch can pick it up, but on cascade-aap
+  a row born `2026-12-15T21:11:14Z` was absent from the RAM buffers, the
+  in-flight map, the executing set, the completion and ack markers, the
+  staged changes, and the state snapshot -- so nothing would ever dispatch it
+  and nothing would delete it before its 24 h TTL. Because
+  `llm_oldest_queue_age_seconds` is the spool's `MIN(born)`, that one row made
+  the instance report 58,596 s of queue age while the next-oldest owned row
+  was 32 min old; k8s, with no such row, read 719 s against buffers at 32 s.
+  An alarm that is always ringing is not an alarm. The dispatch loop now
+  compares the spool table against every ownership set once per
+  `SPOOL_OWNERSHIP_AUDIT_INTERVAL_SECONDS` (60 s) and reports `spool_rows`,
+  `spool_owned_rows`, `spool_unowned_rows`, `spool_unowned_bytes`,
+  `spool_unowned_oldest_age_seconds`, a bounded `spool_unowned_sample` of at
+  most 5 ids, `spool_audit_checked_at` and `spool_audit_age_seconds`. The
+  audit reports and never reaps: the ownership sets are derived, so a missing
+  owner would make real work look unowned, and a report can be wrong without
+  losing anything. A failed read leaves the counters `null` with
+  `spool_audit_error` set, so an unread spool cannot present itself as a clean
+  one, and `_durable_persisted_ids` is deliberately not an owner -- a row on
+  disk while the process's claim says otherwise is the case worth seeing.
+  `stats()` reads the cached audit only, so the probe path still does no I/O.
+  18 regression tests in `tests/test_spool_ownership_audit.py`. Suite: 1,843
+  passed / 7 skipped.
 
 ## 0.2.1rc1 - 2026-11-12
 

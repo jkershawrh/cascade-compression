@@ -560,6 +560,24 @@ class DurableQueue:
                 "max_entries": self.max_entries, "max_bytes": self.max_bytes,
                 "counters": dict(self._counters_cache)}
 
+    def audit_rows(self) -> list:
+        """Return ``(id, born, size)`` for every pending row, oldest first.
+
+        This reads the ``work`` table, so it is not for the liveness path.
+        Unlike ``stats()`` it does not trust the published counters: the point
+        of the read is to see rows the process may have stopped accounting for
+        (observed on cascade-aap 2026-12-16: one row sat in ``work`` for 16 h
+        while the live counters, the RAM buffers, the in-flight map, and the
+        state snapshot all named a different population). A caller comparing
+        this against its own ownership sets needs the table, not the counters.
+        """
+        with self._mutex:
+            return [
+                (str(row[0]), float(row[1]), int(row[2]))
+                for row in self._db.execute(
+                    "SELECT id,born,size FROM work ORDER BY born,id")
+            ]
+
     def recount(self) -> dict:
         """Recompute the live counters from disk and return them.
 
