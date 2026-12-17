@@ -274,6 +274,33 @@ Found by a 2026-11-17 review of the deployed instances. None of these are in
   `stats()` reads the cached audit only, so the probe path still does no I/O.
   18 regression tests in `tests/test_spool_ownership_audit.py`. Suite: 1,843
   passed / 7 skipped.
+- Name the spool rows that a failed classification retains, and stop letting
+  them set the queue age. `_run_llm`'s failure path marked the memory `failed`
+  and popped the in-flight claim, but left the spool row behind; by contract
+  that row is the retry record a restart replays (`restore()` re-admits
+  whatever is still in `work`), so deleting it on failure would give up the
+  replay -- and `wait_for_llm` would then report complete evidence over
+  signals that were never classified. Between the failure and the restart,
+  though, nothing in the process could reach the row, so the ownership audit
+  reported it as an unexplained orphan and the spool's `MIN(born)` pinned
+  `llm_oldest_queue_age_seconds` for its whole 86,400 s TTL. Measured on
+  cascade-aap 2026-12-17: `process.failed = 3` against exactly 3 unowned rows,
+  cascade-k8s `process.failed = 0` against 0 of 1,245, and a queue age of
+  39,517 s against 198 s of buffered work. The failure path now records the
+  work id, and the audit reports those rows in their own bucket --
+  `spool_terminal_failed_rows`, `spool_terminal_failed_bytes`,
+  `spool_terminal_failed_oldest_age_seconds`, a bounded
+  `spool_terminal_failed_sample`, plus `spool_live_rows` and
+  `spool_live_oldest_age_seconds` for the rows a worker can still pick up.
+  `llm_oldest_queue_age_seconds` now follows `live_oldest_born`, so a retained
+  row describes itself instead of describing a backlog that does not exist; an
+  audit that has not run or that failed still falls back to the raw spool head,
+  because an unread spool must not read as an idle one. The rows stay counted
+  in `spool_rows` and `pending_entries`, so `wait_for_llm` keeps reporting
+  incomplete evidence, and nothing is deleted or re-admitted: the only thing
+  pruned is the in-RAM name of a row that has already left the spool. 8
+  regression tests in `tests/test_spool_ownership_audit.py`. Suite: 1,851
+  passed / 7 skipped.
 
 ## 0.2.1rc1 - 2026-11-12
 

@@ -227,6 +227,157 @@ class TestStatsSurface:
         assert "RuntimeError" in stats["spool_audit_error"]
 
 
+def slice_for_dispatch(bridge):
+    """Mirror the queue side of ``_dispatch_llm_batches`` for one entry.
+
+    The batch leaves the RAM queues before a worker thread sees it, which is
+    precisely why a failed entry has nowhere left to be owned from.
+    """
+    with bridge._llm_queue_lock:
+        entry = bridge._llm_buffer[0]
+        bridge._llm_buffer = bridge._llm_buffer[1:]
+        bridge._llm_buffer_bytes = 0
+        bridge._classifier_inflight[entry["_work_id"]] = entry
+    return entry
+
+
+def fail_classification(bridge, entry):
+    def refused(entry, client):
+        raise RuntimeError("llm refused")
+
+    bridge._classify_entry = refused
+    bridge._llm_active_threads = 1
+    bridge._run_llm([entry])
+
+
+class TestTerminalFailure:
+    """A failed classification is named, not orphaned, and not deleted.
+
+    cascade-aap 2026-12-17: one unexplained spool row per classification
+    failure (3 failures, 3 rows) while cascade-k8s with zero failures had
+    zero. The row is not a bug -- ``restore()`` replays it after a restart --
+    but nothing in a running process can reach it, so the audit called it an
+    orphan and the spool's ``MIN(born)`` pinned the queue age at 39,517 s
+    against 198 s of real backlog. The contract these tests pin: the row
+    stays, it is counted in its own bucket, and it does not set the queue age.
+    """
+
+    def test_a_failed_classification_is_named_not_orphaned(self, bridge):
+        bridge._enqueue_llm_signals([make_signal()])
+        entry = slice_for_dispatch(bridge)
+        work_id = entry["_work_id"]
+        assert bridge.audit_spool_ownership()["unowned_rows"] == 0
+
+        fail_classification(bridge, entry)
+
+        outcomes = bridge.get_stats()["llm_signal_outcomes_since_start"]
+        assert outcomes["process"]["failed"] == 1
+        audit = bridge.audit_spool_ownership()
+        assert audit["rows"] == 1
+        assert audit["unowned_rows"] == 0
+        assert audit["terminal_failed_rows"] == 1
+        assert audit["terminal_failed_sample"] == [work_id]
+        assert audit["owned_rows"] + audit["terminal_failed_rows"] == audit["rows"]
+
+    def test_the_failed_row_is_retained_for_replay(self, bridge):
+        signal = make_signal()
+        memory_id = uuid4()
+        # Ingest records the link before admitting; admission copies it into
+        # the entry.
+        bridge._pending_memory_ids[str(signal.signal_id)] = memory_id
+        bridge._enqueue_llm_signals(
+            [signal], memory_targets={id(signal): memory_id})
+        entry = slice_for_dispatch(bridge)
+        assert entry["_memory_ids"] == {str(signal.signal_id): str(memory_id)}
+
+        fail_classification(bridge, entry)
+
+        # ``restore()`` replays whatever is still in ``work``, so the row and
+        # the link it carries are the retry evidence across a restart.
+        assert bridge._durable_queue.stats()["pending_entries"] == 1
+        assert [row[0] for row in bridge._durable_queue.audit_rows()] == [
+            entry["_work_id"]]
+        assert str(signal.signal_id) in bridge._pending_memory_ids
+        assert entry["_memory_ids"] == {str(signal.signal_id): str(memory_id)}
+
+    def test_the_stats_name_the_terminal_bucket(self, bridge):
+        bridge._enqueue_llm_signals([make_signal()])
+        entry = slice_for_dispatch(bridge)
+
+        fail_classification(bridge, entry)
+        bridge.audit_spool_ownership()
+        stats = bridge.get_stats()
+
+        assert stats["spool_terminal_failed_rows"] == 1
+        assert stats["spool_terminal_failed_bytes"] > 0
+        assert stats["spool_terminal_failed_sample"] == [entry["_work_id"]]
+        assert stats["spool_unowned_rows"] == 0
+        # Evidence really is incomplete: the row is still owed a replay.
+        assert stats["spool_rows"] == 1
+
+    def test_a_terminal_row_does_not_set_the_queue_age(self, bridge):
+        # A failed row that has been sitting for six hours, which is what the
+        # three cascade-aap rows looked like after a day: row born six hours
+        # ago, still retained, nothing waiting on it.
+        stale = put_unreachable_row(bridge, age_seconds=6 * 3600)
+        bridge._terminal_failed_work.add(stale)
+        bridge._enqueue_llm_signals([make_signal(marker="fresh")])
+
+        bridge.audit_spool_ownership()
+        stats = bridge.get_stats()
+
+        assert stats["spool_terminal_failed_rows"] == 1
+        assert stats["spool_terminal_failed_sample"] == [stale]
+        assert stats["spool_terminal_failed_oldest_age_seconds"] > 6 * 3600 - 60
+        assert stats["spool_live_rows"] == 1
+        assert stats["spool_live_oldest_age_seconds"] < 60
+        assert stats["llm_oldest_queue_age_seconds"] < 60
+
+    def test_a_failed_row_cannot_pin_the_age_from_the_spool_head(self, bridge):
+        """The spool's own ``MIN(born)`` still reports the retained row."""
+        stale = put_unreachable_row(bridge, age_seconds=6 * 3600)
+        bridge._terminal_failed_work.add(stale)
+
+        bridge.audit_spool_ownership()
+        stats = bridge.get_stats()
+
+        assert bridge._durable_queue.stats()["oldest_born"] is not None
+        assert stats["spool_live_rows"] == 0
+        assert stats["llm_oldest_queue_age_seconds"] == 0.0
+        assert stats["spool_live_oldest_age_seconds"] is None
+
+    def test_no_live_work_reads_as_no_queue_age(self, bridge):
+        bridge._enqueue_llm_signals([make_signal()])
+        entry = slice_for_dispatch(bridge)
+        fail_classification(bridge, entry)
+
+        bridge.audit_spool_ownership()
+        stats = bridge.get_stats()
+
+        # Only a retained row and no queued work: nothing is waiting.
+        assert stats["spool_terminal_failed_rows"] == 1
+        assert stats["spool_live_rows"] == 0
+        assert stats["llm_oldest_queue_age_seconds"] == 0.0
+
+    def test_an_unread_spool_does_not_read_as_idle(self, bridge):
+        """No audit yet is not the same as no queue: fail to the raw head."""
+        put_unreachable_row(bridge, age_seconds=600)
+
+        stats = bridge.get_stats()
+
+        assert stats["spool_rows"] is None
+        assert stats["llm_oldest_queue_age_seconds"] >= 600
+
+    def test_a_terminal_name_is_dropped_when_its_row_is_gone(self, bridge):
+        ghost = str(uuid4())
+        bridge._terminal_failed_work.add(ghost)
+        put_unreachable_row(bridge)
+
+        bridge.audit_spool_ownership()
+
+        assert bridge._terminal_failed_work == set()
+
+
 class TestDispatchClock:
     def test_the_dispatch_loop_audits_on_its_clock(self, bridge, monkeypatch):
         reads = []

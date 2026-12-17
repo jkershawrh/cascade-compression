@@ -601,6 +601,15 @@ class CascadeBridge(LifecycleControls):
         self._qualification_evidence = {}
         self._classifier_inflight = {}
         self._executing_work_ids = set()
+        # Work whose classification ran and failed. The row stays in the spool
+        # on purpose -- it is the record a restart replays (see
+        # ``durable_queue.restore``) -- but between now and that restart
+        # nothing in this process can reach it, so the ownership audit has to
+        # tell "terminal, awaiting replay" apart from "nobody knows why this
+        # is here". In RAM only: after a restart ``restore()`` re-admits these
+        # rows and they are live work again, which is the whole point.
+        self._terminal_failed_work: set = set()
+        self._spool_terminal_failed_seen = 0
         self._completion_pending = {}
         self._completion_ack = set()
         # The ack markers that a completed snapshot actually contains. A marker
@@ -1897,6 +1906,16 @@ class CascadeBridge(LifecycleControls):
         exactly the unsent remainder (measured 2026-12-14: reported 716 s vs
         spool 1,108 s at ``CASCADE_LLM_BATCH=500``). The spool publishes its
         oldest row's birth as a counter, so this stays O(1) and off the disk.
+
+        The spool's ``MIN(born)`` is not the same thing as the head of the
+        queue once a row is retained for replay after a failed classification:
+        that row is not waiting for a worker, it is waiting for a restart, and
+        counting it made this metric describe a day-long backlog that did not
+        exist (cascade-aap 2026-12-17: 39,517 s reported, 198 s buffered, three
+        failed rows). ``live_oldest_born`` comes from the last ownership audit,
+        which already separates those rows. An audit that has not run yet, or
+        that failed, falls back to the raw spool head rather than to a
+        comfortable zero: an unread spool must not read as an idle one.
         """
         buffered = self._llm_buffered_oldest_age_seconds()
         if self._durable_queue is None:
@@ -1905,6 +1924,12 @@ class CascadeBridge(LifecycleControls):
             oldest_born = self._durable_queue.stats().get("oldest_born")
         except Exception:  # noqa: BLE001 - a stat must never break the probe path
             return buffered
+        audited = self._spool_audit or {}
+        if not audited.get("error") and audited.get("live_rows") is not None:
+            # The audit ran and counted the live rows. ``None`` beside a
+            # known live count means there is no queued work at all, which is
+            # a different answer from "nobody has read the spool yet".
+            oldest_born = audited.get("live_oldest_born")
         if oldest_born is None:
             return buffered
         return max(buffered, max(0.0, time.time() - float(oldest_born)))
@@ -1934,6 +1959,14 @@ class CascadeBridge(LifecycleControls):
         ``_durable_persisted_ids`` is deliberately not an owner. It is the
         process's claim about what is on disk, and a row that is on disk while
         the claim says otherwise is exactly the case worth seeing.
+
+        A row whose classification ran and failed is a third thing: the spool
+        keeps it by contract so ``restore()`` replays it after a restart, but
+        until then no live structure can reach it. It is reported in
+        ``terminal_failed_rows`` and is neither forgiven nor called an orphan,
+        and it does not contribute to ``live_oldest_born`` -- nothing is
+        waiting on it. It is still counted in ``rows``, because the evidence
+        really is incomplete until the replay happens.
         """
         self._spool_audit_at = time.monotonic()
         if self._durable_queue is None:
@@ -1946,6 +1979,10 @@ class CascadeBridge(LifecycleControls):
                 "enabled": True, "rows": None, "owned_rows": None,
                 "unowned_rows": None, "unowned_bytes": None,
                 "unowned_oldest_age_seconds": None, "unowned_sample": [],
+                "terminal_failed_rows": None, "terminal_failed_bytes": None,
+                "terminal_failed_oldest_age_seconds": None,
+                "terminal_failed_sample": [],
+                "live_oldest_born": None, "live_rows": None,
                 "checked_at": datetime.now(timezone.utc).isoformat(),
                 "error": f"{type(exc).__name__}: {exc}",
             }
@@ -1970,18 +2007,56 @@ class CascadeBridge(LifecycleControls):
             if identifier:
                 owned.add(str(identifier))
 
-        unowned = [row for row in rows if row[0] not in owned]
+        # A terminal-failed row is owned by the spool's replay contract, not by
+        # a live structure, so it is reported in its own bucket rather than
+        # silently forgiven. It is still counted in ``rows``/``pending_entries``
+        # -- the evidence really is incomplete until a restart replays it, and
+        # ``wait_for_llm`` must keep saying so.
+        terminal = [row for row in rows if row[0] in self._terminal_failed_work]
+        terminal_ids = {row[0] for row in terminal}
+        unowned = [
+            row for row in rows
+            if row[0] not in owned and row[0] not in terminal_ids
+        ]
+        # Keep the terminal names only while their rows exist, so a long-lived
+        # process does not accumulate ids for rows the TTL already retired.
+        # Rows still owed a write are kept: a failed admission flush can leave
+        # the entry staged, and dropping its name early would make it look
+        # unexplained on the next audit.
+        present = {row[0] for row in rows}
+        present.update(str(identifier) for identifier in self._durable_dirty)
+        for entry in self._durable_staged_entries:
+            identifier = entry.get("_work_id")
+            if identifier:
+                present.add(str(identifier))
+        self._terminal_failed_work &= present
         now = time.time()
+        # The head of the *queue*: rows a worker can still pick up. Terminal
+        # rows are excluded because nothing is waiting on them, and unowned
+        # rows are excluded because no worker can reach them either -- the
+        # unowned bucket reports those separately.
+        live_born = [row[1] for row in rows
+                     if row[0] in owned and row[0] not in terminal_ids]
         self._spool_audit = {
             "enabled": True,
             "rows": len(rows),
-            "owned_rows": len(rows) - len(unowned),
+            "owned_rows": sum(
+                1 for row in rows
+                if row[0] in owned and row[0] not in terminal_ids),
             "unowned_rows": len(unowned),
             "unowned_bytes": sum(row[2] for row in unowned),
             "unowned_oldest_age_seconds": (
                 round(max(0.0, now - min(row[1] for row in unowned)), 3)
                 if unowned else 0.0),
             "unowned_sample": [row[0] for row in unowned[:5]],
+            "terminal_failed_rows": len(terminal),
+            "terminal_failed_bytes": sum(row[2] for row in terminal),
+            "terminal_failed_oldest_age_seconds": (
+                round(max(0.0, now - min(row[1] for row in terminal)), 3)
+                if terminal else 0.0),
+            "terminal_failed_sample": [row[0] for row in terminal[:5]],
+            "live_oldest_born": min(live_born) if live_born else None,
+            "live_rows": len(live_born),
             "checked_at": datetime.now(timezone.utc).isoformat(),
         }
         if unowned:
@@ -1995,6 +2070,17 @@ class CascadeBridge(LifecycleControls):
                 "so only TTL will retire them",
                 len(unowned), self._spool_audit["unowned_bytes"],
                 self._spool_audit["unowned_oldest_age_seconds"])
+        if len(terminal) != self._spool_terminal_failed_seen:
+            # State change, not steady state: the counter carries the steady
+            # number, so a log line per audit interval would only add noise.
+            self._spool_terminal_failed_seen = len(terminal)
+            if terminal:
+                log.info(
+                    "Classification spool holds %d terminal-failed row(s) "
+                    "(%d B, oldest %.1f s): retained for replay at the next "
+                    "restart, not queued for a worker",
+                    len(terminal), self._spool_audit["terminal_failed_bytes"],
+                    self._spool_audit["terminal_failed_oldest_age_seconds"])
         return self._spool_audit
 
     def _compact_llm_content(self, content: Any) -> tuple:
@@ -2826,7 +2912,17 @@ class CascadeBridge(LifecycleControls):
             with self._llm_queue_lock:
                 self._llm_accounting_failed += len(entry.get("_signal_ids") or [entry.get("signal_id")])
                 self._set_entry_classification_status(entry, "failed")
-                self._classifier_inflight.pop(entry.get("_work_id"), None)
+                work_id = entry.get("_work_id")
+                self._classifier_inflight.pop(work_id, None)
+                # The row survives by contract, and by contract it is also
+                # unreachable until a restart replays it. Naming it here is
+                # what keeps the audit honest: without this the row reads as
+                # an unexplained orphan, and the spool's ``MIN(born)`` pins
+                # ``llm_oldest_queue_age_seconds`` for its whole TTL (one
+                # failed entry per failure; aap 2026-12-17: 3 failures, 3
+                # rows, queue age 39,517 s against 198 s of real backlog).
+                if work_id:
+                    self._terminal_failed_work.add(str(work_id))
             kind = entry.get("signal_type", "unknown")
             self._llm_failure_counts[kind] += 1
             log.warning("Classification failed for %s: %s", kind, str(error)[:80])
@@ -4682,6 +4778,21 @@ class CascadeBridge(LifecycleControls):
         stats["spool_unowned_oldest_age_seconds"] = audit.get(
             "unowned_oldest_age_seconds")
         stats["spool_unowned_sample"] = list(audit.get("unowned_sample") or [])
+        # Terminal-failed rows are a counted outcome, not an orphan: they are
+        # retained so a restart replays them, and they are named here so the
+        # difference between "failed and waiting for replay" and "nobody knows
+        # why this is here" survives into the metric surface.
+        stats["spool_terminal_failed_rows"] = audit.get("terminal_failed_rows")
+        stats["spool_terminal_failed_bytes"] = audit.get("terminal_failed_bytes")
+        stats["spool_terminal_failed_oldest_age_seconds"] = audit.get(
+            "terminal_failed_oldest_age_seconds")
+        stats["spool_terminal_failed_sample"] = list(
+            audit.get("terminal_failed_sample") or [])
+        stats["spool_live_rows"] = audit.get("live_rows")
+        stats["spool_live_oldest_age_seconds"] = (
+            round(max(0.0, time.time() - float(audit["live_oldest_born"])), 3)
+            if audit.get("live_oldest_born") is not None else None
+        )
         stats["spool_audit_checked_at"] = audit.get("checked_at")
         stats["spool_audit_error"] = audit.get("error")
         stats["spool_audit_age_seconds"] = (
