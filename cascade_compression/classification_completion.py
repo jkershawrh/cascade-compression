@@ -83,7 +83,8 @@ def retain(bridge, entry, result):
                     target = links.get(sid)
                     members.append([sid, str(target) if target else None])
             context = {k: deepcopy(entry[k]) for k in (
-                "signal_type", "signal_id", "namespace", "_qualification_bindings", *bridge._context_keys,
+                "signal_type", "signal_id", "severity", "namespace",
+                "_qualification_bindings", *bridge._context_keys,
             ) if k in entry}
             record = dict(result=value, members=members, context=context)
             record["next_member"] = 0
@@ -408,6 +409,13 @@ def apply(bridge, work_id):
                 # Dispatched members: release them from the in-flight gauge.
                 bridge._llm_accounting_dropped_in_flight += len(dead)
                 bridge._llm_dropped_target_evicted += len(dead)
+                # Same loss as the pre-dispatch purge, different outlet: these
+                # members were answered before their target was evicted. The
+                # severity comes from the context `retain()` writes; a record
+                # retained before that context carried it reads "unknown".
+                bridge._note_target_eviction(
+                    len(dead), record.get("context", {}).get("severity"),
+                    "postdispatch")
     original = {}
     prior_fence = bridge._learning_fence_reason
     noise = value["label"] in SUPPRESSIVE_LABELS

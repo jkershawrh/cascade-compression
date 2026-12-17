@@ -301,6 +301,31 @@ Found by a 2026-11-17 review of the deployed instances. None of these are in
   pruned is the in-RAM name of a row that has already left the spool. 8
   regression tests in `tests/test_spool_ownership_audit.py`. Suite: 1,851
   passed / 7 skipped.
+- Split the target-eviction loss by outlet and by severity.
+  `llm_dropped_target_evicted` was one number for two different losses: the
+  members the dispatch purge retires before the model sees them, and the
+  members `apply()` discards after the model answered because their target
+  was capacity-evicted during the wait. Only the second is what keeping a
+  target alive would recover, and neither said how much was critical/high
+  work. Measured on the fleet 2026-12-17 (40.6 h, receipts plus counters):
+  1,025 critical/high members retired pre-dispatch across 48 receipts --
+  0.12 % of 838,570 dead-target members -- while the combined counter read
+  206,282 on cascade-aap and 44,616 on cascade-k8s since restart, with no
+  severity breakdown at all. `/stats` now reports
+  `llm_target_eviction_census`: `members_predispatch` (never dispatched),
+  `members_postdispatch` (answered, could not apply),
+  `members_restore_discard` (a retained record whose target was already gone
+  at boot), a per-severity map for each, `members_total`, and
+  `members_combined_counter` for the old number. The retention context now
+  carries `severity`, so a record speaks for the work it holds; a record
+  retained by an older build reads `unknown` rather than being guessed. The
+  two live outlets close against the combined counter
+  (`predispatch + postdispatch == llm_dropped_target_evicted`), the `restore`
+  outlet is reported separately because it was never counted in that total,
+  and the census is per process while `members_predispatch_lifetime` resumes
+  across a roll. What gets classified and dropped is unchanged. 12
+  regression tests in `tests/test_target_eviction_census.py`. Suite: 1,863
+  passed / 7 skipped.
 
 ## 0.2.1rc1 - 2026-11-12
 

@@ -541,6 +541,24 @@ class CascadeBridge(LifecycleControls):
         # Results whose linked memory was capacity-evicted before application.
         # Per-process: this is a live loss rate, not a restored ledger.
         self._llm_dropped_target_evicted = 0
+        # That one number is two different losses, and the difference decides
+        # what a fix has to protect. Members discarded here never reached the
+        # model; members discarded at apply() were answered and could not land.
+        # Splitting them -- and each by the severity the record carried -- is
+        # the only way to price the retention question per severity instead of
+        # in aggregate. ``restore_discard`` is the third outlet: a retained
+        # record whose target was already absent at boot. It is *not* part of
+        # ``_llm_dropped_target_evicted``, so the two live outlets are the
+        # ones that must close against it.
+        self._llm_target_evicted_predispatch = 0
+        self._llm_target_evicted_postdispatch = 0
+        self._llm_target_evicted_restore_discard = 0
+        self._llm_target_evicted_predispatch_by_severity: Dict[str, int] = (
+            defaultdict(int))
+        self._llm_target_evicted_postdispatch_by_severity: Dict[str, int] = (
+            defaultdict(int))
+        self._llm_target_evicted_restore_discard_by_severity: Dict[str, int] = (
+            defaultdict(int))
         # Results whose audit destination stayed unavailable past the bound.
         # Same terminal shape as the eviction loss above: counted as dropped,
         # never applied, never reported as success. Without a bound, a hung
@@ -1358,6 +1376,34 @@ class CascadeBridge(LifecycleControls):
         for severity, count in by_severity.items():
             recorded[severity] = recorded.get(severity, 0) + count
 
+    def _note_target_eviction(self, members, severity, outlet):
+        """Count members whose linked memory was gone before they applied.
+
+        ``outlet`` names which discard did it, because the three are not
+        interchangeable: ``predispatch`` never reached the model,
+        ``postdispatch`` was answered and then could not apply, and
+        ``restore`` was discarded from the journal at boot. Callers hold
+        ``_llm_queue_lock``; the counters are per-process, so a roll restarts
+        the census and the lifetime pre-dispatch total stays the only number
+        that survives it.
+        """
+        members = int(members)
+        if members <= 0:
+            return
+        severity = str(severity or "unknown")
+        if outlet == "predispatch":
+            self._llm_target_evicted_predispatch += members
+            bucket = self._llm_target_evicted_predispatch_by_severity
+        elif outlet == "postdispatch":
+            self._llm_target_evicted_postdispatch += members
+            bucket = self._llm_target_evicted_postdispatch_by_severity
+        elif outlet == "restore":
+            self._llm_target_evicted_restore_discard += members
+            bucket = self._llm_target_evicted_restore_discard_by_severity
+        else:  # pragma: no cover - programming error, not an input
+            raise ValueError(f"unknown target eviction outlet: {outlet!r}")
+        bucket[severity] += members
+
     def _drop_dead_targets_locked(self, batch: list) -> list:
         """Resolve entries whose linked memories were already evicted.
 
@@ -1411,6 +1457,9 @@ class CascadeBridge(LifecycleControls):
             for entry in dead:
                 severity = entry.get("severity", "unknown")
                 self._llm_dropped_by_severity[severity] += 1
+                self._note_target_eviction(
+                    len(entry.get("_memory_ids") or {}), severity,
+                    "predispatch")
                 if severity in {"critical", "high"}:
                     receipt_entries += 1
                     receipt_members += len(entry.get("_memory_ids") or {})
@@ -4606,6 +4655,17 @@ class CascadeBridge(LifecycleControls):
                             # process. Update the counters the ledger reads.
                             self._llm_accounting_dropped += len(unapplied)
                             self._llm_accounting_dropped_in_flight += len(unapplied)
+                            # The journal's testimony is that these targets
+                            # are durably gone. Count them where they belong --
+                            # they were dispatched, and a record retained
+                            # before it carried severity reads "unknown". Only
+                            # the absent targets are the eviction loss; every
+                            # unapplied member still has to leave the in-flight
+                            # gauge above.
+                            self._note_target_eviction(
+                                len(missing),
+                                record.get("context", {}).get("severity"),
+                                "restore")
             completion.resume(self)
             if state.get('classifier_work', {}).get('outstanding'):
                 self._mark_state_dirty()
@@ -4717,6 +4777,29 @@ class CascadeBridge(LifecycleControls):
         stats["llm_dropped"] = self._llm_dropped
         stats["llm_dropped_by_severity"] = dict(self._llm_dropped_by_severity)
         stats["llm_dropped_target_evicted"] = self._llm_dropped_target_evicted
+        # One number for two losses was the blind spot: the pre-dispatch share
+        # and the apply-time share move independently, and only the second one
+        # is answered by keeping a target alive. Split, per severity, so the
+        # retention question is priced rather than guessed. Process-scoped;
+        # ``members_predispatch_lifetime`` is the restored monotonic total.
+        stats["llm_target_eviction_census"] = {
+            "scope": "since_process_start",
+            "members_total": (
+                self._llm_target_evicted_predispatch
+                + self._llm_target_evicted_postdispatch
+                + self._llm_target_evicted_restore_discard),
+            "members_predispatch": self._llm_target_evicted_predispatch,
+            "members_postdispatch": self._llm_target_evicted_postdispatch,
+            "members_restore_discard": self._llm_target_evicted_restore_discard,
+            "predispatch_by_severity": dict(sorted(
+                self._llm_target_evicted_predispatch_by_severity.items())),
+            "postdispatch_by_severity": dict(sorted(
+                self._llm_target_evicted_postdispatch_by_severity.items())),
+            "restore_discard_by_severity": dict(sorted(
+                self._llm_target_evicted_restore_discard_by_severity.items())),
+            "members_combined_counter": self._llm_dropped_target_evicted,
+            "members_predispatch_lifetime": self._llm_dropped_dead_target_predispatch,
+        }
         # The receipt channel reports itself: a cap that silently stops sending
         # would be the same blind spot it was built to close.
         stats["queue_drop_receipts_sent"] = self._queue_drop_receipt_sent
