@@ -443,6 +443,11 @@ def poll(bridge):
         if bridge._ledger_token and not bridge._ledger_url.startswith("https://"):
             raise Incomplete("https_required")
         cursor = _cursor(bridge)
+        # The floor this poll started from. An exhaustively walked window that
+        # observes no new verdict cannot advance the floor by observation, and
+        # pinning it there would freeze catch-up on any quiet window: the walk
+        # proved nothing unconsumed exists below the window's end.
+        start_floor = cursor["high_ts"]
         headers = {"Accept-Encoding": "identity"}
         if bridge._ledger_token:
             headers["Authorization"] = "Bearer " + bridge._ledger_token
@@ -487,6 +492,23 @@ def poll(bridge):
                         # the end of the requested window: a verdict written
                         # with an older timestamp can become visible after this
                         # read, and moving past it would skip it.
+                        #
+                        # One exception, without which the rule deadlocks: a
+                        # *stale* window that was walked to its end and
+                        # observed no new verdict pins the floor to itself
+                        # forever, because the next poll rebuilds the identical
+                        # window. The walk already proved nothing unconsumed
+                        # exists below checked_through, so the floor advances
+                        # to it. Verdicts written later with older timestamps
+                        # inside the skipped range are dropped, exactly as the
+                        # legacy path documents: the audit judges continuously
+                        # and demotion signals target current behavior. A
+                        # fresh window keeps the conservative observed-row
+                        # floor unchanged.
+                        if (high_ts <= start_floor
+                                and int(time.time() * 1000) - checked_through
+                                > MAX_AGE_MS):
+                            high_ts = checked_through
                         _commit(bridge, None, high_ts, scope, seen, db, pending)
                         if not strict:
                             raise Incomplete("legacy_negative_only")

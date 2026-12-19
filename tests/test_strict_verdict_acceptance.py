@@ -163,3 +163,66 @@ def test_authenticated_saved_watermark_demotes_and_proves_entry_after_restart(
         assert not b._activated_types and not any(b._activated_contexts.values())
     finally:
         b.close()
+
+
+def test_stale_empty_window_advances_floor_instead_of_deadlocking(
+        tls_gateway, qualified_bridge, monkeypatch):
+    """A quiet stale window must not pin the watermark to itself forever.
+
+    Before the empty-window advance, a stale backlog walked to an empty
+    slice, observed no new verdict, kept the floor at its own start, and
+    rebuilt the identical window on the next poll — catch-up froze at the
+    first quiet slice (seen in production: watermark pinned at
+    2026-12-11T22:14:41Z for seven days behind stale_coverage).
+    """
+    url, ca, rows, calls = tls_gateway
+    rows.clear()
+    monkeypatch.setenv("SSL_CERT_FILE", ca)
+    first = qualified_bridge
+    activate(first, monkeypatch)
+    stale_floor = int(time.time() * 1000) - 7 * 24 * 3600 * 1000
+    first._verdict_watermark = stale_floor
+    assert first._save_state()
+    first.close()
+
+    b = CascadeBridge(domain=first.domain, ledger_url=url, ledger_token="local-test")
+    try:
+        assert not b._poll_gcl_verdicts()
+        assert b.get_stats()["verdict_catchup_error"] == "stale_coverage"
+        # The exhaustively walked empty window advances the floor to its own
+        # end: the walk proved nothing unconsumed exists below it.
+        advanced = b._verdict_watermark
+        assert advanced == int(calls[0]["to_ts"])
+        assert advanced > stale_floor
+        # The next poll resumes from the advanced floor instead of repeating
+        # the deadlocked window.
+        assert not b._poll_gcl_verdicts()
+        assert int(calls[1]["from_ts"]) == advanced
+    finally:
+        b.close()
+
+
+def test_fresh_empty_window_keeps_the_observed_row_floor(
+        tls_gateway, qualified_bridge, monkeypatch):
+    """Only a stale window advances its floor past unobserved territory.
+
+    A fresh window that is walked empty still completes and keeps the
+    conservative newest-observed-row floor unchanged.
+    """
+    url, ca, rows, calls = tls_gateway
+    rows.clear()
+    monkeypatch.setenv("SSL_CERT_FILE", ca)
+    first = qualified_bridge
+    activate(first, monkeypatch)
+    fresh_floor = int(time.time() * 1000) - 5 * 60 * 1000
+    first._verdict_watermark = fresh_floor
+    assert first._save_state()
+    first.close()
+
+    b = CascadeBridge(domain=first.domain, ledger_url=url, ledger_token="local-test")
+    try:
+        assert b._poll_gcl_verdicts()
+        assert b.get_stats()["verdict_catchup_complete"] is True
+        assert b._verdict_watermark == fresh_floor
+    finally:
+        b.close()
