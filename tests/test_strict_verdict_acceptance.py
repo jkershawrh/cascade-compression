@@ -69,8 +69,12 @@ def tls_gateway(tmp_path):
             pos = int(q.get("page_token", "0"))
             entries = selected[pos:pos + int(q["page_size"])]
             end = pos + len(entries)
-            data = json.dumps(dict(entries=entries, total_count=len(selected),
-                                   next_page_token=str(end) if end < len(selected) else "")).encode()
+            # The ledger's count is opt-in: without include_total_count the
+            # page reports None (never zero), matching the deployed contract.
+            total = len(selected) if q.get("include_total_count") == "true" else None
+            payload = dict(entries=entries, total_count=total,
+                           next_page_token=str(end) if end < len(selected) else "")
+            data = json.dumps(payload).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))

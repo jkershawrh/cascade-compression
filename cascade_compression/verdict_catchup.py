@@ -152,6 +152,11 @@ def _legacy_headers(response):
 def _read(client, bridge, cursor, headers):
     params = dict(entry_type=LIVE, page_size=str(cursor["page_size"]), from_ts=cursor["from_ts"],
                   to_ts=cursor["to_ts"], include_content_raw="false")
+    # The strict page validator requires an int total_count; since ledger
+    # v0.3.x the count is opt-in and the response reports null without this
+    # flag, which froze catch-up at "incomplete_page" on every poll
+    # (verdict_checked_through stuck at 0, watermark unmoved).
+    params["include_total_count"] = "true"
     if cursor["offset"]:
         params["page_token"] = str(cursor["offset"])
     url = bridge._ledger_url.rstrip("/") + "/api/entries"
