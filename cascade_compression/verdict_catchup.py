@@ -479,12 +479,24 @@ def poll(bridge):
                         raise
                     except Exception:
                         # A refused or malformed page has rows whose effects
-                        # were applied. Commit them under the last *committed*
-                        # cursor -- not this poll's working one, which may be
-                        # offset 0 and is rejected on reload -- so the page
-                        # stays replayable, then surface the refusal.
-                        _commit(bridge, bridge._verdict_cursor,
-                                bridge._verdict_watermark, scope, seen, db, pending)
+                        # were applied. Commit them under a cursor that keeps
+                        # the refused page replayable. The working cursor is
+                        # that cursor whenever it has advanced past offset 0:
+                        # resuming at the failed page. Committing the last
+                        # *committed* cursor instead reset the walk to the
+                        # window start on every refusal — and a page whose
+                        # total_count once exceeded the ledger's count budget
+                        # (a dense window's count measured 1.9 s median
+                        # against a 2 s budget, null on 9 of 30 requests)
+                        # therefore pinned the watermark forever: every poll
+                        # restarted from offset 0 and hit the same flake.
+                        # Offset 0 itself stays on the last committed cursor
+                        # because a saved offset-0 cursor is rejected on
+                        # reload.
+                        resume = (cursor if cursor and cursor["offset"] > 0
+                                  else bridge._verdict_cursor)
+                        _commit(bridge, resume, bridge._verdict_watermark,
+                                scope, seen, db, pending)
                         raise
                     if cursor is None:
                         # The only evidence that opens suppression authority.

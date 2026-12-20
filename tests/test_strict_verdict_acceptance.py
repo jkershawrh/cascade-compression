@@ -48,7 +48,7 @@ def tls_gateway(tmp_path):
     leaf_path.write_bytes(leaf.public_bytes(serialization.Encoding.PEM))
     key_path.write_bytes(server_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                                  serialization.NoEncryption()))
-    rows, calls = [], []
+    rows, calls, flake = [], [], set()
     class Gateway(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -71,7 +71,15 @@ def tls_gateway(tmp_path):
             end = pos + len(entries)
             # The ledger's count is opt-in: without include_total_count the
             # page reports None (never zero), matching the deployed contract.
-            total = len(selected) if q.get("include_total_count") == "true" else None
+            # ``flake`` simulates a count that once exceeded the server's
+            # count budget: the offset is served a null total one time.
+            if pos in flake:
+                flake.discard(pos)
+                total = None
+            elif q.get("include_total_count") == "true":
+                total = len(selected)
+            else:
+                total = None
             payload = dict(entries=entries, total_count=total,
                            next_page_token=str(end) if end < len(selected) else "")
             data = json.dumps(payload).encode()
@@ -88,7 +96,7 @@ def tls_gateway(tmp_path):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f"https://127.0.0.1:{server.server_port}", str(ca_path), rows, calls
+        yield f"https://127.0.0.1:{server.server_port}", str(ca_path), rows, calls, flake
     finally:
         server.shutdown()
         server.server_close()
@@ -98,7 +106,7 @@ def tls_gateway(tmp_path):
 @pytest.mark.parametrize("minutes", [5, 25])
 def test_authenticated_saved_watermark_demotes_and_proves_entry_after_restart(
         minutes, tls_gateway, qualified_bridge, monkeypatch):
-    url, ca, rows, calls = tls_gateway
+    url, ca, rows, calls, flake = tls_gateway
     monkeypatch.setenv("CASCADE_VERDICT_PAGE_SIZE", "1")
     monkeypatch.setenv("CASCADE_VERDICT_MAX_PAGES", "1")
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
@@ -175,7 +183,7 @@ def test_stale_empty_window_advances_floor_instead_of_deadlocking(
     first quiet slice (seen in production: watermark pinned at
     2026-12-11T22:14:41Z for seven days behind stale_coverage).
     """
-    url, ca, rows, calls = tls_gateway
+    url, ca, rows, calls, flake = tls_gateway
     rows.clear()
     monkeypatch.setenv("SSL_CERT_FILE", ca)
     first = qualified_bridge
@@ -209,7 +217,7 @@ def test_fresh_empty_window_keeps_the_observed_row_floor(
     A fresh window that is walked empty still completes and keeps the
     conservative newest-observed-row floor unchanged.
     """
-    url, ca, rows, calls = tls_gateway
+    url, ca, rows, calls, flake = tls_gateway
     rows.clear()
     monkeypatch.setenv("SSL_CERT_FILE", ca)
     first = qualified_bridge
@@ -224,5 +232,52 @@ def test_fresh_empty_window_keeps_the_observed_row_floor(
         assert b._poll_gcl_verdicts()
         assert b.get_stats()["verdict_catchup_complete"] is True
         assert b._verdict_watermark == fresh_floor
+    finally:
+        b.close()
+
+
+def test_mid_walk_count_flake_resumes_from_the_failed_page(
+        tls_gateway, qualified_bridge, monkeypatch):
+    """A flaky total_count must not reset the walk to the window start.
+
+    Production pinned a dense window this way: the per-page count of a
+    four-hour window measured ~1.9 s median against the ledger's 2 s count
+    budget and served null on roughly a third of requests; the refusal
+    handler committed the last committed cursor (None after an EOF), every
+    poll restarted the window at offset 0, and the watermark never moved.
+    """
+    url, ca, rows, calls, flake = tls_gateway
+    monkeypatch.setenv("SSL_CERT_FILE", ca)
+    monkeypatch.setenv("CASCADE_VERDICT_PAGE_SIZE", "2")
+    monkeypatch.setenv("CASCADE_VERDICT_MAX_PAGES", "2")
+    first = qualified_bridge
+    activate(first, monkeypatch)
+    now = int(time.time() * 1000)
+    for position in range(1, 7):
+        rows.append(dict(entry_id=str(uuid4()), entry_type="audit.verdict",
+                         agent_id="governed-cognitive-loop", source_id="gcl-cascade-audit",
+                         correlation_id=str(uuid4()), written_ts=now - 60_000 + position,
+                         chain_position=position, content=dict(verdict="SURVIVES",
+                         domain=first.domain, original_agent="synthetic_rule",
+                         subject_type="routine", decision_ref=str(uuid4()))))
+    first._verdict_watermark = now - 120_000
+    assert first._save_state()
+    first.close()
+
+    b = CascadeBridge(domain=first.domain, ledger_url=url, ledger_token="local-test")
+    try:
+        # Poll 1 walks pages at offsets 0 and 2; the page at offset 2 is
+        # served a null count once and refuses. The walk must commit the
+        # working cursor (offset 2), not reset to the window start.
+        flake.add(2)
+        assert not b._poll_gcl_verdicts()
+        assert b.get_stats()["verdict_catchup_error"] == "incomplete_page"
+        snapshot = json.loads(Path(b._state_file).read_text())
+        assert snapshot["verdict_cursor"]["offset"] == 2
+        # Poll 2 resumes from the failed page and completes the window.
+        assert b._poll_gcl_verdicts()
+        assert b.get_stats()["verdict_catchup_complete"] is True
+        assert int(calls[-1]["page_token"]) >= 2
+        assert b._verdict_watermark >= now - 60_000 + 6
     finally:
         b.close()
